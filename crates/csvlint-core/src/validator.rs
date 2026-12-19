@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{BufRead, Write};
 
 use anyhow::{Context, Result, bail};
-use encoding_rs::{Encoding, UTF_8};
+use encoding_rs::Encoding;
 
 use crate::encoding::{decode_lossy, decode_strict};
 use crate::fix::{self, Fixes, Join, NameProblem, QuoteRepair};
@@ -126,19 +126,6 @@ pub enum IssueKind {
         problem: NameProblem,
         renamed: Option<String>,
     },
-    /// Zeile liegt in einer anderen Kodierung vor als die Datei (gemischte
-    /// Datei), z.B. UTF-8 in einer Windows-1252-Datei.
-    ForeignEncoding {
-        line_encoding: &'static str,
-        file_encoding: &'static str,
-        /// in der Kodierung der Datei darstellbar (`--fix encoding` möglich)
-        convertible: bool,
-    },
-    /// Zeile aus einer anderen Kodierung umgewandelt (`--fix encoding`).
-    EncodingConverted {
-        from: &'static str,
-        to: &'static str,
-    },
     /// Umgebrochene Zeilen zusammengeführt (`--fix join`).
     LinesJoined { column: String, lines: usize },
     /// Einzelnes CR (`\r`) mitten in der Zeile; `fixed` mit `--fix cr`.
@@ -164,7 +151,6 @@ impl IssueKind {
             IssueKind::Repaired { .. }
             | IssueKind::TrailingFieldsRemoved { .. }
             | IssueKind::QuotesEscaped
-            | IssueKind::EncodingConverted { .. }
             | IssueKind::LinesJoined { .. }
             | IssueKind::UnclosedQuoteRepaired { .. }
             | IssueKind::FieldsFilled { .. }
@@ -187,32 +173,8 @@ impl fmt::Display for IssueKind {
                 f,
                 "erwartet {expected} Felder, gefunden {found} (Korrektur: --fix fill)"
             ),
-            IssueKind::InvalidEncoding { encoding } if *encoding == "UTF-8" => write!(
-                f,
-                "ungültige Zeichen für Kodierung UTF-8, Zeile vermutlich windows-1252 \
-                 (Korrektur: --fix encoding)"
-            ),
             IssueKind::InvalidEncoding { encoding } => {
                 write!(f, "ungültige Zeichen für Kodierung {encoding}")
-            }
-            IssueKind::ForeignEncoding {
-                line_encoding,
-                file_encoding,
-                convertible,
-            } => {
-                write!(
-                    f,
-                    "Zeile ist vermutlich {line_encoding}-kodiert, die Datei wird als \
-                     {file_encoding} gelesen"
-                )?;
-                if *convertible {
-                    write!(f, " (Korrektur: --fix encoding)")
-                } else {
-                    write!(f, "; Zeichen in {file_encoding} nicht darstellbar")
-                }
-            }
-            IssueKind::EncodingConverted { from, to } => {
-                write!(f, "Zeile war {from}-kodiert; nach {to} umgewandelt")
             }
             IssueKind::LinesJoined { column, lines } => write!(
                 f,
@@ -371,8 +333,6 @@ pub struct Summary {
     pub type_warnings: u64,
     pub empty_lines: u64,
     pub header_errors: u64,
-    /// Kopfzeile korrigiert (z.B. umkodiert, `--fix encoding`)
-    pub header_repaired: u64,
     /// Zeilenenden der Datei
     pub eol: EolStats,
     /// BOM am Dateianfang (0/1)
@@ -390,7 +350,6 @@ impl Summary {
             && self.repaired == 0
             && self.type_warnings == 0
             && self.header_errors == 0
-            && self.header_repaired == 0
     }
 }
 
@@ -561,29 +520,6 @@ pub fn validate<R: BufRead, W: Write>(
         let mut cur_parsed: Cow<Parsed> = Cow::Borrowed(&parsed);
         let mut fixes: Vec<IssueKind> = pre_fix.into_iter().collect();
 
-        // Zeile in der anderen Kodierung einer gemischten Datei
-        if let Some(foreign) = fix::foreign_encoding(config.encoding, &raw) {
-            let from = foreign.line_encoding.name();
-            match foreign.converted {
-                Some(converted) if config.fixes.encoding => {
-                    errors.retain(|e| !matches!(e, IssueKind::InvalidEncoding { .. }));
-                    cur_parsed = Cow::Owned(parse(strip_eol(&converted), config.delimiter));
-                    cur = Cow::Owned(converted);
-                    fixes.push(IssueKind::EncodingConverted {
-                        from,
-                        to: config.encoding.name(),
-                    });
-                }
-                // UTF-8-Datei: schon als ungültige Zeichen gemeldet
-                _ if config.encoding == UTF_8 => {}
-                converted => errors.push(IssueKind::ForeignEncoding {
-                    line_encoding: from,
-                    file_encoding: config.encoding.name(),
-                    convertible: converted.is_some(),
-                }),
-            }
-        }
-
         if std::mem::take(&mut header_pending) {
             // Kopfzeile: legt Feldanzahl, Spaltennamen, Freitext-Spalte und Typen fest.
             let content = strip_eol(&cur);
@@ -593,8 +529,7 @@ pub fn validate<R: BufRead, W: Write>(
                 .map(|f| field_value(config.encoding, content, f).trim().to_string())
                 .collect();
             summary.header_errors += errors.len() as u64;
-            summary.header_repaired += (!fixes.is_empty()) as u64;
-            for kind in errors.into_iter().chain(fixes) {
+            for kind in errors {
                 report(line, kind, &raw)?;
             }
 
@@ -656,12 +591,9 @@ pub fn validate<R: BufRead, W: Write>(
         let mut repaired = None;
         let mut warnings = Vec::new();
 
-        let encoding_ok = !errors.iter().any(|e| {
-            matches!(
-                e,
-                IssueKind::InvalidEncoding { .. } | IssueKind::ForeignEncoding { .. }
-            )
-        });
+        let encoding_ok = !errors
+            .iter()
+            .any(|e| matches!(e, IssueKind::InvalidEncoding { .. }));
         if config.fixes.quotes
             && encoding_ok
             && !cur_parsed.quote_errors.is_empty()
@@ -1635,85 +1567,6 @@ mod tests {
         let mut f = Fixes::default();
         f.set(fix, true);
         f
-    }
-
-    #[test]
-    fn windows_1252_lines_in_utf8_file() {
-        let data = b"Name;Ort\nM\xfcller;K\xf6ln\nWei\xc3\x9f;Graz\n";
-        // ohne Korrektur: Fehler mit Hinweis, Zeile entfällt
-        let r = run_with(data, config()).unwrap();
-        assert_eq!(r.summary.invalid, 1);
-        assert!(r.issues[0].kind.to_string().contains("--fix encoding"));
-        assert_eq!(r.out, "Name;Ort\nWeiß;Graz\n".as_bytes());
-
-        let cfg = Config {
-            fixes: fix_only(crate::fix::Fix::Encoding),
-            ..config()
-        };
-        let r = run_with(data, cfg).unwrap();
-        assert_eq!(
-            kinds(&r),
-            [(
-                2,
-                IssueKind::EncodingConverted {
-                    from: "windows-1252",
-                    to: "UTF-8"
-                }
-            )]
-        );
-        assert_eq!(r.summary.repaired, 1);
-        assert_eq!(r.out, "Name;Ort\nMüller;Köln\nWeiß;Graz\n".as_bytes());
-    }
-
-    #[test]
-    fn utf8_lines_in_windows_1252_file() {
-        let mut data = b"Gr\xf6\xdfe;Ort\n1;K\xf6ln\n".to_vec();
-        data.extend_from_slice("2;Düsseldorf\n3;Łódź\n".as_bytes());
-        let cfg = Config {
-            encoding: WINDOWS_1252,
-            ..config()
-        };
-        let r = run_with(&data, cfg.clone()).unwrap();
-        assert_eq!(r.summary.invalid, 2);
-        assert_eq!(
-            r.issues[0].kind,
-            IssueKind::ForeignEncoding {
-                line_encoding: "UTF-8",
-                file_encoding: "windows-1252",
-                convertible: true
-            }
-        );
-        assert_eq!(r.out, b"Gr\xf6\xdfe;Ort\n1;K\xf6ln\n");
-
-        let cfg = Config {
-            fixes: fix_only(crate::fix::Fix::Encoding),
-            ..cfg
-        };
-        let r = run_with(&data, cfg).unwrap();
-        assert_eq!(r.summary.repaired, 1);
-        // Ł ist in Windows-1252 nicht darstellbar: bleibt ein Fehler
-        assert_eq!(r.summary.invalid, 1);
-        assert!(matches!(
-            r.issues[1].kind,
-            IssueKind::ForeignEncoding {
-                convertible: false,
-                ..
-            }
-        ));
-        assert_eq!(r.out, b"Gr\xf6\xdfe;Ort\n1;K\xf6ln\n2;D\xfcsseldorf\n");
-    }
-
-    #[test]
-    fn header_in_other_encoding_is_converted() {
-        let cfg = Config {
-            fixes: fix_only(crate::fix::Fix::Encoding),
-            text_column: Some("Größe".into()),
-            ..config()
-        };
-        let r = run_with(b"id;Gr\xf6\xdfe\n1;x\n", cfg).unwrap();
-        assert_eq!(r.summary.header_repaired, 1);
-        assert!(!r.summary.is_clean());
-        assert_eq!(r.out, "id;Größe\n1;x\n".as_bytes());
     }
 
     #[test]

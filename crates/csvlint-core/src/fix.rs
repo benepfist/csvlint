@@ -5,8 +5,6 @@
 //!   (`"er sagte "nein""` → `"er sagte ""nein"""`)
 //! - `eol`: fehlendes Zeilenende in der letzten Zeile ergänzen
 //! - `header`: leere und doppelte Spaltennamen eindeutig machen
-//! - `encoding`: Zeilen in der jeweils anderen Kodierung (UTF-8 ↔ Windows-1252)
-//!   in die Kodierung der Datei umwandeln
 //! - `join`: umgebrochene Zeilen zusammenführen, wenn die Feldanzahl dann passt
 //! - `cr`: einzelne Wagenrücklaufzeichen (CR) mitten in der Zeile bereinigen
 //! - `unclosed`: nicht geschlossenes Anführungszeichen am Zeilenende schließen
@@ -18,9 +16,9 @@
 
 use std::fmt;
 
-use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
+use encoding_rs::Encoding;
 
-use crate::encoding::{decode_strict, encode};
+use crate::encoding::encode;
 use crate::parse::{Field, Parsed, parse, strip_eol};
 
 /// Eine Korrekturart.
@@ -30,7 +28,6 @@ pub enum Fix {
     Quotes,
     Eol,
     Header,
-    Encoding,
     Join,
     Cr,
     Unclosed,
@@ -38,12 +35,11 @@ pub enum Fix {
 }
 
 impl Fix {
-    pub const ALL: [Fix; 9] = [
+    pub const ALL: [Fix; 8] = [
         Fix::Trailing,
         Fix::Quotes,
         Fix::Eol,
         Fix::Header,
-        Fix::Encoding,
         Fix::Join,
         Fix::Cr,
         Fix::Unclosed,
@@ -57,7 +53,6 @@ impl Fix {
             Fix::Quotes => "quotes",
             Fix::Eol => "eol",
             Fix::Header => "header",
-            Fix::Encoding => "encoding",
             Fix::Join => "join",
             Fix::Cr => "cr",
             Fix::Unclosed => "unclosed",
@@ -72,7 +67,6 @@ impl Fix {
             Fix::Quotes => "nicht verdoppelte Anführungszeichen maskieren",
             Fix::Eol => "fehlendes Zeilenende am Dateiende ergänzen",
             Fix::Header => "leere und doppelte Spaltennamen eindeutig machen",
-            Fix::Encoding => "Zeilen in anderer Kodierung umwandeln (UTF-8 ↔ Windows-1252)",
             Fix::Join => "umgebrochene Zeilen zusammenführen",
             Fix::Cr => "einzelne CR-Zeichen mitten in der Zeile bereinigen",
             Fix::Unclosed => "nicht geschlossene Anführungszeichen reparieren",
@@ -94,7 +88,6 @@ pub struct Fixes {
     pub quotes: bool,
     pub eol: bool,
     pub header: bool,
-    pub encoding: bool,
     pub join: bool,
     pub cr: bool,
     pub unclosed: bool,
@@ -107,7 +100,6 @@ impl Fixes {
         quotes: true,
         eol: true,
         header: true,
-        encoding: true,
         join: true,
         cr: true,
         unclosed: true,
@@ -120,7 +112,6 @@ impl Fixes {
             Fix::Quotes => self.quotes,
             Fix::Eol => self.eol,
             Fix::Header => self.header,
-            Fix::Encoding => self.encoding,
             Fix::Join => self.join,
             Fix::Cr => self.cr,
             Fix::Unclosed => self.unclosed,
@@ -134,7 +125,6 @@ impl Fixes {
             Fix::Quotes => &mut self.quotes,
             Fix::Eol => &mut self.eol,
             Fix::Header => &mut self.header,
-            Fix::Encoding => &mut self.encoding,
             Fix::Join => &mut self.join,
             Fix::Cr => &mut self.cr,
             Fix::Unclosed => &mut self.unclosed,
@@ -176,44 +166,6 @@ pub fn combine(fixes: &[Fixes]) -> Fixes {
         }
     }
     all
-}
-
-/// Zeile in der „anderen“ Kodierung einer gemischten Datei.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForeignLine {
-    /// vermutete Kodierung der Zeile
-    pub line_encoding: &'static Encoding,
-    /// Zeile in der Kodierung der Datei; `None`, wenn ein Zeichen dort nicht
-    /// darstellbar ist
-    pub converted: Option<Vec<u8>>,
-}
-
-/// Erkennt Zeilen, die in der jeweils anderen der beiden häufigen Kodierungen
-/// vorliegen: Windows-1252 in einer UTF-8-Datei (ungültiges UTF-8) oder UTF-8
-/// in einer Windows-1252-Datei (gültiges UTF-8 mit Nicht-ASCII-Zeichen).
-/// `None` für passende Zeilen und für andere Kodierungen.
-pub fn foreign_encoding(encoding: &'static Encoding, raw: &[u8]) -> Option<ForeignLine> {
-    if encoding == UTF_8 {
-        if decode_strict(UTF_8, raw).is_some() {
-            return None;
-        }
-        let (text, _) = WINDOWS_1252.decode_without_bom_handling(raw);
-        Some(ForeignLine {
-            line_encoding: WINDOWS_1252,
-            converted: Some(text.into_owned().into_bytes()),
-        })
-    } else if encoding == WINDOWS_1252 {
-        if raw.is_ascii() {
-            return None;
-        }
-        let text = std::str::from_utf8(raw).ok()?;
-        Some(ForeignLine {
-            line_encoding: UTF_8,
-            converted: encode(WINDOWS_1252, text),
-        })
-    } else {
-        None
-    }
 }
 
 /// Enthält der Inhalt ein `\r`, das nicht zu einem `\r\n` gehört?
@@ -720,27 +672,6 @@ mod tests {
         assert!(parse_fixes("bla").is_err());
         let all = combine(&[parse_fixes("eol").unwrap(), parse_fixes("header").unwrap()]);
         assert!(all.eol && all.header && !all.trailing && !all.quotes);
-    }
-
-    #[test]
-    fn foreign_lines_in_mixed_files() {
-        // Windows-1252 in einer UTF-8-Datei
-        let f = foreign_encoding(UTF_8, b"1;M\xfcller\n").unwrap();
-        assert_eq!(f.line_encoding, WINDOWS_1252);
-        assert_eq!(f.converted.as_deref(), Some("1;Müller\n".as_bytes()));
-        assert_eq!(foreign_encoding(UTF_8, "1;Müller\n".as_bytes()), None);
-
-        // UTF-8 in einer Windows-1252-Datei
-        let f = foreign_encoding(WINDOWS_1252, "1;Müller\n".as_bytes()).unwrap();
-        assert_eq!(f.line_encoding, UTF_8);
-        assert_eq!(f.converted.as_deref(), Some(&b"1;M\xfcller\n"[..]));
-        assert_eq!(foreign_encoding(WINDOWS_1252, b"1;M\xfcller\n"), None);
-        assert_eq!(foreign_encoding(WINDOWS_1252, b"1;Meier\n"), None);
-        // nicht in Windows-1252 darstellbar
-        let f = foreign_encoding(WINDOWS_1252, "1;Łódź\n".as_bytes()).unwrap();
-        assert_eq!(f.converted, None);
-        // andere Kodierungen werden nicht angefasst
-        assert_eq!(foreign_encoding(encoding_rs::ISO_8859_2, b"1;\xb3\n"), None);
     }
 
     fn cr(s: &str) -> Option<String> {

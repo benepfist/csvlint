@@ -427,16 +427,14 @@ fn fixes_repair_low_risk_problems() {
 }
 
 #[test]
-fn mixed_encoding_wrapped_lines_and_lone_cr() {
+fn wrapped_lines_and_lone_cr() {
     let dir = tmp("fix2");
     let input = dir.join("in.csv");
     let out = dir.join("out.csv");
-    // überwiegend UTF-8, eine Zeile Windows-1252, eine umgebrochene Zeile,
-    // ein einzelnes CR
+    // eine umgebrochene Zeile, ein einzelnes CR
     let mut data = "Name;Ort;Notiz\nÄrger;Köln;über\nWeiß;Graz;a\rb\n"
         .as_bytes()
         .to_vec();
-    data.extend_from_slice(b"M\xfcller;Ulm;x\n");
     data.extend_from_slice("Groß;Bad\nHonnef;y\n".as_bytes());
     fs::write(&input, &data).unwrap();
 
@@ -444,7 +442,6 @@ fn mixed_encoding_wrapped_lines_and_lone_cr() {
     assert_eq!(o.status.code(), Some(1));
     let text = stdout(&o);
     assert!(text.contains("UTF-8 (erkannt)"), "{text}");
-    assert!(text.contains("(Korrektur: --fix encoding)"), "{text}");
     assert!(text.contains("(Korrektur: --fix cr)"), "{text}");
 
     let o = csvlint(&[
@@ -452,18 +449,14 @@ fn mixed_encoding_wrapped_lines_and_lone_cr() {
         "-out".as_ref(),
         out.as_os_str(),
         "--fix".as_ref(),
-        "encoding,join,cr".as_ref(),
+        "join,cr".as_ref(),
     ]);
     let text = stdout(&o);
-    assert!(
-        text.contains("Zeile war windows-1252-kodiert; nach UTF-8 umgewandelt"),
-        "{text}"
-    );
     assert!(text.contains("2 Zeilen zusammengeführt"), "{text}");
     assert!(text.contains("fehlerhaft:      0"), "{text}");
     assert_eq!(
         fs::read_to_string(&out).unwrap(),
-        "Name;Ort;Notiz\nÄrger;Köln;über\nWeiß;Graz;a b\nMüller;Ulm;x\nGroß;\"Bad\nHonnef\";y\n"
+        "Name;Ort;Notiz\nÄrger;Köln;über\nWeiß;Graz;a b\nGroß;\"Bad\nHonnef\";y\n"
     );
 }
 

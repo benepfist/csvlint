@@ -78,7 +78,6 @@ fn fix_label(fix: Fix) -> &'static str {
         Fix::Quotes => "Anführungszeichen maskieren",
         Fix::Eol => "Zeilenende am Dateiende ergänzen",
         Fix::Header => "Spaltennamen eindeutig machen",
-        Fix::Encoding => "Gemischte Kodierung umwandeln",
         Fix::Join => "Umgebrochene Zeilen zusammenführen",
         Fix::Cr => "Einzelne CR-Zeichen bereinigen",
         Fix::Unclosed => "Offene Anführungszeichen reparieren",
@@ -1137,12 +1136,6 @@ mod tests {
                 read_as: Some("UTF-8"),
             }),
             IssueKind::FinalLineBreak { added: false },
-            IssueKind::InvalidEncoding { encoding: "UTF-8" },
-            IssueKind::ForeignEncoding {
-                line_encoding: "UTF-8",
-                file_encoding: "windows-1252",
-                convertible: true,
-            },
             IssueKind::LoneCr { fixed: false },
             IssueKind::UnclosedQuote,
             IssueKind::FieldCount {

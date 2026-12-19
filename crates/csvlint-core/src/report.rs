@@ -68,9 +68,6 @@ impl Reporter {
         if summary.header_errors > 0 {
             writeln!(w, "Fehler Kopfzeile:  {}", summary.header_errors)?;
         }
-        if summary.header_repaired > 0 {
-            writeln!(w, "Kopfzeile repariert: ja")?;
-        }
         if summary.empty_lines > 0 {
             writeln!(
                 w,
