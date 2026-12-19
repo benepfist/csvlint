@@ -9,7 +9,7 @@ use encoding_rs::Encoding;
 use crate::encoding::{decode_lossy, decode_strict};
 use crate::output::OutWriter;
 use crate::parse::{Parsed, parse, strip_eol};
-use crate::records::{Item, RecordReader};
+use crate::records::{EolStats, Item, RecordReader};
 use crate::types::{ColumnType, ColumnTypeSpec, field_value};
 
 /// Einstellungen für einen Validierungslauf.
@@ -86,13 +86,18 @@ pub enum IssueKind {
     },
     /// Zeile lässt sich nicht in die Ausgabekodierung umwandeln.
     Unencodable { encoding: &'static str },
+    /// Die Datei verwendet nicht (nur) Linux-Zeilenenden (LF). Einmal pro
+    /// Datei gemeldet, an der ersten betroffenen Zeile.
+    LineEndings { crlf: u64, cr: u64, total: u64 },
 }
 
 impl IssueKind {
     pub fn severity(&self) -> Severity {
         match self {
             IssueKind::EmptyLine => Severity::Info,
-            IssueKind::Repaired { .. } | IssueKind::TypeMismatch { .. } => Severity::Warning,
+            IssueKind::Repaired { .. }
+            | IssueKind::TypeMismatch { .. }
+            | IssueKind::LineEndings { .. } => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -144,6 +149,21 @@ impl fmt::Display for IssueKind {
                     "enthält Zeichen, die in {encoding} nicht darstellbar sind"
                 )
             }
+            IssueKind::LineEndings { crlf, cr, total } => {
+                let mut parts = Vec::new();
+                if *crlf > 0 {
+                    parts.push(format!("CRLF (Windows) in {crlf}"));
+                }
+                if *cr > 0 {
+                    parts.push(format!("CR (klassisches Mac OS) in {cr}"));
+                }
+                write!(
+                    f,
+                    "Zeilenenden nicht im Linux-Format (LF): {} von {total} Zeilen \
+                     (--out schreibt LF)",
+                    parts.join(", ")
+                )
+            }
         }
     }
 }
@@ -171,6 +191,8 @@ pub struct Summary {
     pub type_warnings: u64,
     pub empty_lines: u64,
     pub header_errors: u64,
+    /// Zeilenenden der Datei
+    pub eol: EolStats,
     /// Spalten mit Typ; leer, wenn keine Typprüfung aktiv war
     pub columns: Vec<ColumnInfo>,
 }
@@ -182,6 +204,7 @@ impl Summary {
             && self.repaired == 0
             && self.type_warnings == 0
             && self.header_errors == 0
+            && self.eol.non_lf() == 0
     }
 }
 
@@ -265,7 +288,7 @@ impl Schema {
 /// Jeder Befund wird an `on_issue` übergeben. Ist `out` gesetzt, werden die
 /// Kopfzeile und alle gültigen (ggf. reparierten) Datensätze dorthin geschrieben.
 pub fn validate<R: BufRead, W: Write>(
-    records: RecordReader<R>,
+    mut records: RecordReader<R>,
     config: &Config,
     mut out: Option<&mut OutWriter<W>>,
     mut on_issue: impl FnMut(&Issue) -> Result<()>,
@@ -282,8 +305,11 @@ pub fn validate<R: BufRead, W: Write>(
         })
     };
 
-    for item in records {
-        let (line, raw, parsed) = match item.context("Eingabedatei konnte nicht gelesen werden")? {
+    while let Some(item) = records
+        .next_item()
+        .context("Eingabedatei konnte nicht gelesen werden")?
+    {
+        let (line, raw, parsed) = match item {
             Item::Empty { line } => {
                 summary.empty_lines += 1;
                 report(line, IssueKind::EmptyLine, b"")?;
@@ -416,6 +442,21 @@ pub fn validate<R: BufRead, W: Write>(
             summary.valid += 1;
             summary.type_warnings += has_type_warning as u64;
         }
+    }
+
+    // Zeilenenden: eine Warnung für die ganze Datei statt einer pro Zeile.
+    summary.eol = records.eol_stats();
+    if let Some(first) = summary.eol.first_non_lf {
+        let eol = summary.eol;
+        report(
+            first,
+            IssueKind::LineEndings {
+                crlf: eol.crlf,
+                cr: eol.cr,
+                total: eol.total(),
+            },
+            b"",
+        )?;
     }
 
     // Spaltentypen nur aufführen, wenn die Typprüfung aktiv war.
@@ -567,12 +608,54 @@ mod tests {
     }
 
     #[test]
-    fn valid_file_is_copied_byte_for_byte() {
-        let data = "a;b\r\n\"x\";\"y \"\"z\"\"\"\r\n1;2";
+    fn valid_lf_file_is_copied_byte_for_byte() {
+        let data = "a;b\n\"x\";\"y \"\"z\"\"\"\n1;2";
         let r = run(data);
         assert!(r.summary.is_clean());
         assert_eq!(r.summary.records, 2);
+        assert_eq!(r.summary.eol.lf, 2);
         assert_eq!(r.out, data.as_bytes());
+    }
+
+    #[test]
+    fn crlf_file_gets_one_warning_and_lf_output() {
+        let r = run("a;b\r\n\"x\r\ny\";2\r\n\r\n1;2\r\n");
+        assert_eq!(r.summary.valid, 2);
+        assert!(!r.summary.is_clean());
+        assert_eq!(
+            kinds(&r),
+            [
+                (4, IssueKind::EmptyLine),
+                (
+                    1,
+                    IssueKind::LineEndings {
+                        crlf: 5,
+                        cr: 0,
+                        total: 5
+                    }
+                ),
+            ]
+        );
+        assert_eq!(r.issues[1].kind.severity(), Severity::Warning);
+        // auch der Umbruch im maskierten Feld wird LF
+        assert_eq!(r.out, b"a;b\n\"x\ny\";2\n1;2\n");
+    }
+
+    #[test]
+    fn mixed_line_endings_start_at_first_non_lf_line() {
+        let r = run("a;b\n1;2\n3;4\r\n5;6\n");
+        assert_eq!(
+            kinds(&r),
+            [(
+                3,
+                IssueKind::LineEndings {
+                    crlf: 1,
+                    cr: 0,
+                    total: 4
+                }
+            )]
+        );
+        assert_eq!(r.out, b"a;b\n1;2\n3;4\n5;6\n");
     }
 
     #[test]
@@ -679,14 +762,23 @@ mod tests {
                         merged: 2
                     }
                 ),
+                (
+                    1,
+                    IssueKind::LineEndings {
+                        crlf: 4,
+                        cr: 0,
+                        total: 4
+                    }
+                ),
             ]
         );
+        // repariert und mit LF geschrieben
         assert_eq!(
             String::from_utf8(r.out).unwrap(),
-            "id;Beschreibung;preis\r\n\
-             1;Schraube;0,10\r\n\
-             2;\"Mutter; verzinkt; M8\";0,05\r\n\
-             3;\"5\"\" Rohr; lang\";9,90\r\n"
+            "id;Beschreibung;preis\n\
+             1;Schraube;0,10\n\
+             2;\"Mutter; verzinkt; M8\";0,05\n\
+             3;\"5\"\" Rohr; lang\";9,90\n"
         );
     }
 

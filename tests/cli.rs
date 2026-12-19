@@ -24,7 +24,7 @@ fn stdout(o: &Output) -> String {
 }
 
 #[test]
-fn latin1_with_errors_out_is_byte_identical() {
+fn latin1_crlf_out_keeps_bytes_but_converts_line_endings() {
     let dir = tmp("latin1");
     let input = dir.join("in.csv");
     let out = dir.join("out.csv");
@@ -53,11 +53,22 @@ fn latin1_with_errors_out_is_byte_identical() {
         "Bericht darf nicht auf stdout landen"
     );
 
+    // Kodierung und Inhalt unverändert, Zeilenenden als LF
     assert_eq!(
         fs::read(&out).unwrap(),
-        b"Name;Ort;Betrag\r\nM\xfcller;\"K\xf6ln, Innenstadt\";1,50\r\nWei\xdf;Graz;2\r\n"
+        b"Name;Ort;Betrag\nM\xfcller;\"K\xf6ln, Innenstadt\";1,50\nWei\xdf;Graz;2\n"
     );
     let report = fs::read_to_string(&report).unwrap();
+    assert!(
+        report.contains(
+            "Zeile 1 [Warnung]: Zeilenenden nicht im Linux-Format (LF): CRLF (Windows) in 5 von 5 Zeilen"
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("Zeilenenden:       CRLF (Windows)\n"),
+        "{report}"
+    );
     assert!(
         report.contains("Zeile 3 [Hinweis]: leere Zeile"),
         "{report}"
@@ -224,4 +235,43 @@ fn column_types_can_be_given_explicitly() {
     let o = csvlint(&[input.as_os_str(), "-c".as_ref(), "Preis=zahl".as_ref()]);
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("nicht in der Kopfzeile gefunden"));
+}
+
+#[test]
+fn classic_mac_line_endings() {
+    let dir = tmp("cr");
+    let input = dir.join("in.csv");
+    let out = dir.join("out.csv");
+    fs::write(&input, "id;Text\r1;\"zwei\rZeilen\"\r2;b;zuviel\r3;c\r").unwrap();
+
+    let o = csvlint(&[input.as_os_str(), "-out".as_ref(), out.as_os_str()]);
+    assert_eq!(o.status.code(), Some(1));
+    let report = stdout(&o);
+    // Zeilen werden an CR getrennt, Zeilennummern stimmen
+    assert!(
+        report.contains("Zeile 4 [Fehler]: erwartet 2 Felder, gefunden 3"),
+        "{report}"
+    );
+    assert!(
+        report.contains("CR (klassisches Mac OS) in 5 von 5 Zeilen"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Trennzeichen:      ';' (erkannt)"),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "id;Text\n1;\"zwei\nZeilen\"\n3;c\n"
+    );
+}
+
+#[test]
+fn lf_file_is_clean() {
+    let dir = tmp("lf");
+    let input = dir.join("in.csv");
+    fs::write(&input, "a;b\n1;2\n").unwrap();
+    let o = csvlint(&[input.as_os_str()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("Zeilenenden:       LF\n"));
 }

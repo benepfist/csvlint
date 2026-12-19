@@ -16,7 +16,7 @@ csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <K
 | `<DATEI>` | zu prüfende CSV-Datei |
 | `-d`, `--delimiter` | Trennzeichen (`,` `;` `\|` `tab` …); ohne Angabe automatische Erkennung |
 | `-e`, `--encoding` | Kodierung der Eingabe (`utf8`, `latin1`, `windows-1252`, `utf16`, …); ohne Angabe automatische Erkennung |
-| `-o`, `-out`, `--out` | schreibt eine neue Datei ohne fehlerhafte Zeilen; gültige Zeilen bleiben **byte-genau unverändert** |
+| `-o`, `-out`, `--out` | schreibt eine neue Datei ohne fehlerhafte Zeilen; gültige Zeilen bleiben **byte-genau unverändert**, nur die Zeilenenden werden zu LF |
 | `--out-encoding` | Kodierung der `--out`-Datei (Standard: wie die Eingabe) – Konvertierung |
 | `-r`, `-report`, `--report` | schreibt den Bericht in eine Datei statt nach stdout |
 | `-t`, `--text-column` | Freitext-Spalte (Name oder Nummer ab 1) für die Reparatur nicht maskierter Trennzeichen |
@@ -30,7 +30,7 @@ Alle langen Optionen funktionieren auch mit einem Bindestrich (`-out`, `-report`
 
 **Exit-Codes:** `0` fehlerfrei · `1` Fehler oder Warnungen (fehlerhafte, reparierte Zeilen, Typ-Abweichungen) ·
 `2` Laufzeitfehler (Datei fehlt, unbekannte Spalte …). Leere Zeilen beeinflussen
-den Exit-Code nicht.
+den Exit-Code nicht; Zeilenenden ungleich LF sind eine Warnung (Exit-Code 1).
 
 ## Architektur
 
@@ -41,10 +41,10 @@ src/
   encoding.rs   Kodierung erkennen, BOM, strikt dekodieren, kodieren (inkl. UTF-16)
   delimiter.rs  Trennzeichen erkennen
   parse.rs      Zerlegung eines Datensatzes in Felder (RFC 4180) mit Quote-Fehlern
-  records.rs    physische Zeilen → Datensätze (mehrzeilige Felder, leere Zeilen, Wiederaufsetzen)
+  records.rs    physische Zeilen → Datensätze (mehrzeilige Felder, leere Zeilen, Wiederaufsetzen, Zeilenenden zählen)
   types.rs      Spaltentypen: Vorgaben parsen, lernen (1. Durchlauf), Werte prüfen
   validator.rs  Prüfungen, Reparatur der Freitext-Spalte (2. Durchlauf)
-  output.rs     --out: Originalbytes durchreichen oder umkodieren
+  output.rs     --out: Originalbytes durchreichen oder umkodieren, Zeilenenden → LF
   report.rs     Textbericht und Zusammenfassung
 tests/cli.rs    End-to-End-Tests des Binaries
 ```
@@ -65,6 +65,7 @@ ASCII-kompatible Kodierungen werden byteweise verarbeitet. Andere (UTF-16 …)
 werden beim Lesen nach UTF-8 umkodiert und für `--out` zurückkodiert.
 
 `--out`: ohne `--out-encoding` werden die Originalbytes geschrieben (inkl. BOM).
+Zeilenenden werden dabei immer in LF umgewandelt (siehe „Zeilenenden“).
 Mit Konvertierung wird eine BOM geschrieben, wenn die Quelle eine hatte oder das
 Ziel UTF-16 ist. Nicht darstellbare Zeichen → Zeile wird als Fehler gemeldet und
 nicht geschrieben.
@@ -81,6 +82,7 @@ nicht geschrieben.
 | zu viele Felder, Reparatur passt nicht zu den Spaltentypen | Fehler | nein |
 | Wert passt nicht zum Spaltentyp | Warnung | ja |
 | Zeichen in `--out-encoding` nicht darstellbar | Fehler | nein |
+| Zeilenenden nicht LF (CRLF, CR) – **einmal pro Datei** | Warnung | ja, mit LF |
 
 ### Nicht maskierte Trennzeichen in Freitext
 Ohne `--text-column`: Zeilen mit zu vielen Feldern werden mit dem Hinweis auf ein
@@ -129,6 +131,21 @@ gemeldet. Die Zeile bleibt in `--out`, der Exit-Code ist 1. Bei aktiver
 Typprüfung listet die Zusammenfassung alle Spalten mit Typ und Herkunft
 (`erkannt`, `vorgegeben` oder `nicht geprüft`).
 
+### Zeilenenden
+Pro physischer Zeile wird das Zeilenende gezählt: LF (Linux), CRLF (Windows), CR
+(klassisches Mac OS). Ist nicht jede Zeile LF, gibt es **eine** Warnung für die
+ganze Datei, an der ersten betroffenen Zeile und mit Anzahl je Art, z.B.
+„CRLF (Windows) in 12 von 12 Zeilen“. Der Bericht steht am Ende der Befunde, da
+die Zahlen erst nach dem Durchlauf feststehen. Die Zusammenfassung zeigt
+`Zeilenenden: LF`, `CRLF (Windows)` oder `gemischt: …`.
+
+`--out` schreibt immer LF: `\r\n` → `\n`, bei CR-Dateien auch `\r` → `\n`, und
+zwar auch innerhalb mehrzeiliger maskierter Felder (wie `dos2unix`).
+
+CR-Dateien: Enthält die Stichprobe kein `\n`, aber `\r`, werden physische
+Zeilen an `\r` getrennt. Sonst bleibt ein einzelnes `\r` mitten in einer Zeile
+normaler Inhalt.
+
 ### Wiederaufsetzen bei offenem Anführungszeichen
 Ein Feld in Anführungszeichen darf Zeilenumbrüche enthalten. Bleibt es bis zum
 Dateiende oder `--max-record-lines` offen, wird nur die erste Zeile als Fehler
@@ -144,6 +161,7 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
 2b. **Spaltentypen** ✅ – Erkennung (Ganzzahl, Zahl, Datum, Text), Typ-Warnungen,
    Plausibilitätsprüfung reparierter Zeilen; opt-in über `--type-check` und
    `--column-type`
+2c. **Zeilenenden** ✅ – Erkennung LF/CRLF/CR, Warnung, `--out` schreibt LF
 3. **Ausgabe**
    - `--format text|json|csv` für den Bericht
    - `--max-errors N` / `--quiet`
@@ -165,6 +183,8 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
 - Die Typprüfung ist opt-in (`--type-check`, `--column-type`); Typ-Abweichungen
   sind Warnungen (Zeile bleibt in `--out`), führen aber zu Exit-Code 1.
 - Ohne Typprüfung werden Reparaturen über `--text-column` ungeprüft übernommen.
+- Zeilenenden ungleich LF sind eine Warnung (eine pro Datei); `--out` wandelt
+  sie immer in LF um. Das ersetzt für Zeilenenden die byte-genaue Übernahme.
 
 ## Bekannte Grenzen
 - Die Reparatur bleibt eine Heuristik: Passen nach dem Zusammenführen zufällig
@@ -178,3 +198,7 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
   und nicht als Fehler gemeldet.
 - Shift_JIS u.ä. werden byteweise verarbeitet; `|` als Trennzeichen kann dort
   im zweiten Byte eines Zeichens vorkommen.
+- Eine fehlende Zeilenende-Markierung in der letzten Zeile wird weder gemeldet
+  noch in `--out` ergänzt.
+- Bei LF/CRLF-Dateien bleibt ein einzelnes `\r` mitten in einer Zeile unverändert
+  und wird nicht gemeldet.

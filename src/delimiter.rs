@@ -13,9 +13,9 @@ const MAX_LINES: usize = 50;
 /// Anzahl (> 0) in den meisten Zeilen auftritt; bei Gleichstand der mit mehr
 /// Spalten. Gibt `None` zurück, wenn keiner der Kandidaten vorkommt.
 pub fn detect(sample: &[u8]) -> Option<u8> {
+    // an \n und \r trennen: deckt LF, CRLF und CR ab (leere Teile entfallen)
     let lines: Vec<&[u8]> = sample
-        .split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .split(|&b| b == b'\n' || b == b'\r')
         .filter(|l| !l.is_empty())
         .take(MAX_LINES)
         .collect();
@@ -69,6 +69,7 @@ mod tests {
         assert_eq!(detect(b"a;b;c\r\n1;2;3\r\n"), Some(b';'));
         assert_eq!(detect(b"a\tb\n1\t2\n"), Some(b'\t'));
         assert_eq!(detect(b"a|b\n1|2\n"), Some(b'|'));
+        assert_eq!(detect(b"a;b;c\r1;2;3\r4;5;6\r"), Some(b';'));
     }
 
     #[test]

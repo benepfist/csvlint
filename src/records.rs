@@ -22,12 +22,66 @@ pub enum Item {
     Unclosed { line: u64, raw: Vec<u8> },
 }
 
+/// Zeichen, an dem physische Zeilen getrennt werden.
+///
+/// `\n` für LF- und CRLF-Dateien. Nur wenn die Stichprobe kein einziges `\n`,
+/// aber `\r` enthält (klassisches Mac OS), wird an `\r` getrennt. Ein einzelnes
+/// `\r` mitten in einer LF-Zeile bleibt so normaler Inhalt.
+pub fn detect_line_break(sample: &[u8]) -> u8 {
+    if !sample.contains(&b'\n') && sample.contains(&b'\r') {
+        b'\r'
+    } else {
+        b'\n'
+    }
+}
+
+/// Zählung der Zeilenenden aller physischen Zeilen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EolStats {
+    /// `\n` (Linux/Unix)
+    pub lf: u64,
+    /// `\r\n` (Windows)
+    pub crlf: u64,
+    /// `\r` (klassisches Mac OS)
+    pub cr: u64,
+    /// erste Zeile mit einem anderen Zeilenende als LF
+    pub first_non_lf: Option<u64>,
+}
+
+impl EolStats {
+    /// Zeilen mit einem anderen Zeilenende als LF.
+    pub fn non_lf(&self) -> u64 {
+        self.crlf + self.cr
+    }
+
+    /// Zeilen mit Zeilenende (die letzte Zeile darf ohne sein).
+    pub fn total(&self) -> u64 {
+        self.lf + self.crlf + self.cr
+    }
+
+    fn add(&mut self, line_no: u64, line: &[u8]) {
+        if line.ends_with(b"\r\n") {
+            self.crlf += 1;
+        } else if line.ends_with(b"\n") {
+            self.lf += 1;
+            return;
+        } else if line.ends_with(b"\r") {
+            self.cr += 1;
+        } else {
+            return; // letzte Zeile ohne Zeilenende
+        }
+        self.first_non_lf.get_or_insert(line_no);
+    }
+}
+
 pub struct RecordReader<R> {
     inner: R,
     delimiter: u8,
+    line_break: u8,
     max_lines: usize,
     line: u64,
     pushback: VecDeque<(u64, Vec<u8>)>,
+    eol: EolStats,
 }
 
 impl<R: BufRead> RecordReader<R> {
@@ -35,10 +89,23 @@ impl<R: BufRead> RecordReader<R> {
         Self {
             inner,
             delimiter,
+            line_break: b'\n',
             max_lines: max_lines.max(1),
             line: 0,
             pushback: VecDeque::new(),
+            eol: EolStats::default(),
         }
+    }
+
+    /// Trennzeichen für physische Zeilen setzen (siehe [`detect_line_break`]).
+    pub fn with_line_break(mut self, line_break: u8) -> Self {
+        self.line_break = line_break;
+        self
+    }
+
+    /// Zeilenenden der bisher gelesenen Zeilen.
+    pub fn eol_stats(&self) -> EolStats {
+        self.eol
     }
 
     fn next_line(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
@@ -46,10 +113,12 @@ impl<R: BufRead> RecordReader<R> {
             return Ok(Some(l));
         }
         let mut buf = Vec::new();
-        if self.inner.read_until(b'\n', &mut buf)? == 0 {
+        if self.inner.read_until(self.line_break, &mut buf)? == 0 {
             return Ok(None);
         }
         self.line += 1;
+        // nur frisch gelesene Zeilen zählen, nicht zurückgelegte
+        self.eol.add(self.line, &buf);
         Ok(Some((self.line, buf)))
     }
 
@@ -156,5 +225,68 @@ mod tests {
         let got = items("1;\"a\n2;b\n3;c\n4;d\"\n", 2);
         assert_eq!(got[0], ('U', 1, "1;\"a\n".into()));
         assert_eq!(got[1], ('R', 2, "2;b\n".into()));
+    }
+
+    fn eol(data: &str, line_break: u8) -> EolStats {
+        let mut r = RecordReader::new(data.as_bytes(), b';', 100).with_line_break(line_break);
+        while r.next_item().unwrap().is_some() {}
+        r.eol_stats()
+    }
+
+    #[test]
+    fn line_break_detection() {
+        assert_eq!(detect_line_break(b"a\r\nb\r\n"), b'\n');
+        assert_eq!(detect_line_break(b"a\nb"), b'\n');
+        assert_eq!(detect_line_break(b"a\rb\r"), b'\r');
+        assert_eq!(detect_line_break(b"abc"), b'\n');
+    }
+
+    #[test]
+    fn counts_line_endings() {
+        assert_eq!(
+            eol("a\nb\nc", b'\n'),
+            EolStats {
+                lf: 2,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            eol("a\nb\r\n\r\nc\n", b'\n'),
+            EolStats {
+                lf: 2,
+                crlf: 2,
+                cr: 0,
+                first_non_lf: Some(2)
+            }
+        );
+    }
+
+    #[test]
+    fn classic_mac_line_endings_are_split_at_cr() {
+        let mut r =
+            RecordReader::new(&b"a;b\r1;\"x\ry\"\r2;3"[..], b';', 100).with_line_break(b'\r');
+        let mut lines = Vec::new();
+        while let Some(item) = r.next_item().unwrap() {
+            if let Item::Record { line, raw, .. } = item {
+                lines.push((line, raw));
+            }
+        }
+        assert_eq!(
+            lines,
+            [
+                (1, b"a;b\r".to_vec()),
+                (2, b"1;\"x\ry\"\r".to_vec()), // mehrzeiliges Feld
+                (4, b"2;3".to_vec()),
+            ]
+        );
+        assert_eq!(r.eol_stats().cr, 3);
+        assert_eq!(r.eol_stats().first_non_lf, Some(1));
+    }
+
+    #[test]
+    fn pushed_back_lines_are_not_counted_twice() {
+        // offenes " → Zeilen 2 und 3 werden zurückgelegt und erneut gelesen
+        let s = eol("1;\"offen\r\n2;b\r\n3;c\r\n", b'\n');
+        assert_eq!(s.crlf, 3);
     }
 }

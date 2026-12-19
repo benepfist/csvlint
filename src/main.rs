@@ -12,7 +12,7 @@ use encoding_rs_io::DecodeReaderBytesBuilder;
 use csvlint::cli::{Cli, normalize_args};
 use csvlint::encoding::{self, Detected, decode_lossy};
 use csvlint::output::OutWriter;
-use csvlint::records::RecordReader;
+use csvlint::records::{self, RecordReader};
 use csvlint::report::{Reporter, RunInfo, display_delimiter};
 use csvlint::{delimiter, types, validator};
 
@@ -60,19 +60,19 @@ fn run(cli: &Cli) -> Result<bool> {
     let working = working_encoding(source);
     drop(file);
 
-    // Trennzeichen
-    let delimiter = match cli.delimiter {
-        Some(d) => d,
-        None => {
-            let body = &sample[detected.bom_len..];
-            let body: Cow<[u8]> = if working == source {
-                Cow::Borrowed(body)
-            } else {
-                Cow::Owned(decode_lossy(source, body).into_owned().into_bytes())
-            };
-            delimiter::detect(&body).unwrap_or(b',')
-        }
+    // Stichprobe in der Kodierung, die der Reader liefert
+    let body = &sample[detected.bom_len..];
+    let body: Cow<[u8]> = if working == source {
+        Cow::Borrowed(body)
+    } else {
+        Cow::Owned(decode_lossy(source, body).into_owned().into_bytes())
     };
+
+    // Trennzeichen und Zeilenumbruch
+    let delimiter = cli
+        .delimiter
+        .unwrap_or_else(|| delimiter::detect(&body).unwrap_or(b','));
+    let line_break = records::detect_line_break(&body);
 
     let mut out = match &cli.out {
         Some(path) => {
@@ -83,13 +83,16 @@ fn run(cli: &Cli) -> Result<bool> {
                 )
             })?;
             let target = cli.out_encoding.unwrap_or(source);
-            Some(OutWriter::new(
-                BufWriter::new(f),
-                source,
-                detected.bom_len > 0,
-                working,
-                target,
-            )?)
+            Some(
+                OutWriter::new(
+                    BufWriter::new(f),
+                    source,
+                    detected.bom_len > 0,
+                    working,
+                    target,
+                )?
+                .with_cr_line_breaks(line_break == b'\r'),
+            )
         }
         None => None,
     };
@@ -108,7 +111,7 @@ fn run(cli: &Cli) -> Result<bool> {
     let has_header = !cli.no_header;
     let open_records = || -> Result<_> {
         let reader = open_input(&cli.input, detected)?;
-        Ok(RecordReader::new(reader, delimiter, cli.max_record_lines))
+        Ok(RecordReader::new(reader, delimiter, cli.max_record_lines).with_line_break(line_break))
     };
 
     // Erster Durchlauf (nur mit --type-check): Spaltentypen aus den Daten lernen

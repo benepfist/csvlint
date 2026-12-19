@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 
+use crate::records::EolStats;
 use crate::validator::{Issue, Summary};
 
 /// Rahmendaten eines Laufs für die Zusammenfassung.
@@ -60,6 +61,7 @@ impl Reporter {
             display_delimiter(info.delimiter),
             auto(info.delimiter_detected)
         )?;
+        writeln!(w, "Zeilenenden:       {}", describe_eol(&summary.eol))?;
         writeln!(w, "Datensätze:        {}", summary.records)?;
         writeln!(w, "  gültig:          {}", summary.valid)?;
         if summary.type_warnings > 0 {
@@ -92,6 +94,28 @@ impl Reporter {
             }
         }
         w.flush()
+    }
+}
+
+/// `LF`, `CRLF (Windows)`, `CR (klassisches Mac OS)` oder bei gemischten
+/// Zeilenenden die Anzahl je Art.
+pub fn describe_eol(eol: &EolStats) -> String {
+    let kinds = [
+        (eol.lf, "LF"),
+        (eol.crlf, "CRLF (Windows)"),
+        (eol.cr, "CR (klassisches Mac OS)"),
+    ];
+    let used: Vec<_> = kinds.iter().filter(|(n, _)| *n > 0).collect();
+    match used.as_slice() {
+        [] => "keine".to_string(),
+        [(_, name)] => name.to_string(),
+        _ => {
+            let parts: Vec<_> = used
+                .iter()
+                .map(|(n, name)| format!("{n}× {name}"))
+                .collect();
+            format!("gemischt: {}", parts.join(", "))
+        }
     }
 }
 
