@@ -30,6 +30,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Höhe einer Zeile der Befundliste (für die virtualisierte Liste fest).
 const ROW_HEIGHT: f32 = 26.;
 
+/// Mindesthöhe der Befundliste (Kopfzeile und gut vier Zeilen).
+const MIN_LIST_HEIGHT: f32 = 140.;
+
+/// Höchsthöhe des Detailbereichs; längerer Inhalt wird darin gescrollt.
+const MAX_DETAIL_HEIGHT: f32 = 220.;
+
 /// Schweregrade in Anzeigereihenfolge.
 const SEVERITIES: [Severity; 3] = [Severity::Error, Severity::Warning, Severity::Info];
 
@@ -841,6 +847,8 @@ impl CsvLint {
             .flex_col()
             .flex_1()
             .min_h_0()
+            // auch bei geöffnetem Detailbereich bleiben einige Zeilen sichtbar
+            .min_h(px(MIN_LIST_HEIGHT))
             .mx_3()
             .rounded_md()
             .border_1()
@@ -851,40 +859,73 @@ impl CsvLint {
             .child(body)
     }
 
-    fn render_detail(&self) -> Option<impl IntoElement> {
-        let issue = self.issues.get(self.selected?)?;
+    /// Details zum ausgewählten Befund. Die Höhe ist begrenzt, langer Inhalt
+    /// wird gescrollt – sonst verdrängt er die Befundliste.
+    fn render_detail(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let ix = self.selected?;
+        let issue = self.issues.get(ix)?;
         let (fg, _) = severity_colors(issue.kind.severity());
+        let title = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .pt_2()
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(fg))
+                    .child(format!("Zeile {} · {}", issue.line, issue.kind.severity())),
+            )
+            .child(
+                button("close-detail", "Schließen", true)
+                    .text_xs()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.selected = None;
+                        cx.notify();
+                    })),
+            );
+        let body = div()
+            // eigene ID je Befund: Scrollposition beginnt bei jedem Befund oben
+            .id(("detail-body", ix))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_1()
+            .px_3()
+            .pb_3()
+            .overflow_y_scroll()
+            .child(gui_wording(&issue.kind.to_string()))
+            .when(!issue.content.is_empty(), |d| {
+                d.child(
+                    div()
+                        .p_2()
+                        .rounded(px(3.))
+                        .bg(rgb(BG))
+                        .font_family(mono_font())
+                        .child(issue.content.clone()),
+                )
+            });
         Some(
             div()
                 .flex()
                 .flex_col()
                 .flex_none()
+                .max_h(px(MAX_DETAIL_HEIGHT))
                 .gap_1()
                 .mx_3()
                 .mt_2()
-                .p_3()
                 .rounded_md()
                 .border_1()
                 .border_color(rgb(BORDER))
                 .bg(rgb(PANEL))
                 .text_sm()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(fg))
-                        .child(format!("Zeile {} · {}", issue.line, issue.kind.severity())),
-                )
-                .child(gui_wording(&issue.kind.to_string()))
-                .when(!issue.content.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .p_2()
-                            .rounded(px(3.))
-                            .bg(rgb(BG))
-                            .font_family(mono_font())
-                            .child(issue.content.clone()),
-                    )
-                }),
+                .overflow_hidden()
+                .child(title)
+                .child(body),
         )
     }
 
@@ -1000,7 +1041,7 @@ impl Render for CsvLint {
                 .child(self.render_summary())
                 .child(self.render_filters(cx))
                 .child(self.render_issues(cx))
-                .children(self.render_detail())
+                .children(self.render_detail(cx))
                 .into_any_element()
         };
 
