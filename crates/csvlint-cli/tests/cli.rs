@@ -353,3 +353,16 @@ fn excel_style_file_with_bom_and_crlf_exits_zero() {
     );
     assert!(!report.contains("[Warnung]"), "{report}");
 }
+
+#[test]
+fn no_report_file_is_left_behind_on_runtime_errors() {
+    let dir = tmp("noreport");
+    let report = dir.join("report.txt");
+    let o = csvlint(&[
+        dir.join("fehlt.csv").as_os_str(),
+        "-report".as_ref(),
+        report.as_os_str(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!report.exists(), "leere Berichtsdatei angelegt");
+}

@@ -1,21 +1,10 @@
-//! Ausgabe des Berichts (stdout oder Datei).
+//! Bericht als Text: Befunde und Zusammenfassung (Kommandozeile, Export).
 
 use std::io::{self, Write};
 
+use crate::check::RunInfo;
 use crate::records::EolStats;
 use crate::validator::{Issue, Summary};
-
-/// Rahmendaten eines Laufs für die Zusammenfassung.
-#[derive(Debug, Clone)]
-pub struct RunInfo {
-    pub delimiter: u8,
-    pub delimiter_detected: bool,
-    pub encoding: &'static str,
-    pub encoding_detected: bool,
-    pub bom: bool,
-    /// Spaltentypen wurden aus den Daten erkannt (`--type-check`).
-    pub types_inferred: bool,
-}
 
 /// Schreibt Befunde und Zusammenfassung als Text.
 ///
@@ -27,6 +16,11 @@ pub struct Reporter {
 impl Reporter {
     pub fn new(out: Box<dyn Write>) -> Self {
         Self { out }
+    }
+
+    /// Schreibt gepufferte Daten weg und meldet dabei auftretende Fehler.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.out.flush()
     }
 
     pub fn issue(&mut self, issue: &Issue) -> io::Result<()> {

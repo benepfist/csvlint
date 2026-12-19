@@ -35,26 +35,65 @@ Zeilenenden, BOM) beeinflussen den Exit-Code nicht.
 ## Architektur
 
 ```
-src/
-  main.rs       Ablauf: Argumente → Kodierung → Trennzeichen → Validierung → Bericht → Exit-Code
-  cli.rs        clap-Definition, Parsing von Trennzeichen, Einbindestrich-Optionen
-  encoding.rs   Kodierung erkennen, BOM, strikt dekodieren, kodieren (inkl. UTF-16)
-  delimiter.rs  Trennzeichen erkennen
-  parse.rs      Zerlegung eines Datensatzes in Felder (RFC 4180) mit Quote-Fehlern
-  records.rs    physische Zeilen → Datensätze (mehrzeilige Felder, leere Zeilen, Wiederaufsetzen, Zeilenenden zählen, BOM am Zeilenanfang entfernen)
-  types.rs      Spaltentypen: Vorgaben parsen, lernen (1. Durchlauf), Werte prüfen
-  validator.rs  Prüfungen, Reparatur der Freitext-Spalte (2. Durchlauf)
-  output.rs     --out: Originalbytes durchreichen oder umkodieren, Zeilenenden → LF, ohne BOM
-  report.rs     Textbericht und Zusammenfassung
-tests/cli.rs    End-to-End-Tests des Binaries
+Cargo.toml                 Workspace: Versionen, Abhängigkeiten, Release-Profil
+crates/
+  csvlint-core/             Prüflogik, ohne Abhängigkeit von CLI oder GUI
+    src/
+      lib.rs               öffentliche Schnittstelle (Re-Exporte)
+      check.rs             kompletter Prüflauf: Options → run() → Outcome;
+                           Befunde per Callback, Fortschritt/Abbruch über Control
+      encoding.rs          Kodierung erkennen und parsen, BOM, strikt dekodieren, kodieren (inkl. UTF-16)
+      delimiter.rs         Trennzeichen erkennen und parsen
+      parse.rs             Zerlegung eines Datensatzes in Felder (RFC 4180) mit Quote-Fehlern
+      records.rs           physische Zeilen → Datensätze (mehrzeilige Felder, leere Zeilen,
+                           Wiederaufsetzen, Zeilenenden zählen, BOM am Zeilenanfang entfernen)
+      types.rs             Spaltentypen: Vorgaben parsen, lernen (1. Durchlauf), Werte prüfen
+      validator.rs         Prüfungen, Reparatur der Freitext-Spalte (2. Durchlauf)
+      output.rs            bereinigte Datei: Originalbytes oder umkodiert, LF, ohne BOM
+      report.rs            Textbericht und Zusammenfassung
+  csvlint-cli/              Kommandozeile (Binary `csvlint`)
+    src/main.rs            Argumente → csvlint_core::run → Bericht → Exit-Code
+    src/cli.rs             clap-Definition, Einbindestrich-Optionen, Cli → Options
+    tests/cli.rs           End-to-End-Tests des Binaries
+  csvlint-gui/              (geplant) Oberfläche mit gpui, nutzt nur csvlint-core
 ```
+
+### Schnittstelle für Anwendungen (`csvlint-core`)
+
+```rust
+use csvlint_core::{Control, Options, run};
+
+let mut opts = Options::new("daten.csv");      // alles automatisch
+opts.out = Some("sauber.csv".into());
+let control = Control::new();                    // klonbar, threadsicher
+let outcome = run(&opts, &control, |issue| {     // Befund sofort, während des Laufs
+    println!("Zeile {}: {}", issue.line, issue.kind);
+    Ok(())
+})?;
+println!("{} fehlerhaft", outcome.summary.invalid);
+```
+
+- `Options` entspricht den CLI-Optionen (ohne `--report`); `None` heißt
+  „automatisch erkennen“.
+- `Control` liefert `progress()` (Abschnitt, gelesene Bytes, Dateigröße) und
+  `cancel()`. Ein abgebrochener Lauf endet mit dem Fehler `Cancelled`
+  (`err.is::<Cancelled>()`); eine angefangene bereinigte Datei wird entfernt.
+- `Issue`, `Summary`, `RunInfo`, `Outcome` sind einfache Daten (`Clone`,
+  `Send`) und können an einen UI-Thread übergeben werden.
+- Der Core hängt nur von `anyhow`, `encoding_rs` und `encoding_rs_io` ab; `clap`
+  gehört allein zur CLI. Texte (Meldungen, Typnamen) sind deutsch und kommen
+  aus dem Core, damit CLI und GUI gleich formulieren.
+
+**Für die GUI (gpui) vorgesehen:** `run` blockiert und gehört in einen
+Hintergrund-Task; Befunde werden über einen Kanal an die Ansicht geschickt, die
+per Timer `control.progress()` abfragt. Der Abbrechen-Knopf ruft `cancel()`.
 
 - **Eigener Parser statt `csv`-Crate:** nötig, um die Originalbytes jeder Zeile
   zu behalten, Quote-Fehler zu erkennen und die Feldpositionen für die
   Reparatur zu kennen.
 - **Streaming:** Die Datei wird zeilenweise gelesen (bei automatischer
   Kodierungserkennung einmal zusätzlich für die UTF-8-Prüfung).
-- **Crates:** `clap`, `anyhow`, `encoding_rs`, `encoding_rs_io`.
+- **Crates:** `clap` (nur CLI), `anyhow`, `encoding_rs`, `encoding_rs_io`.
 
 ### Kodierung
 1. `--encoding` gesetzt → diese Kodierung. Eine BOM wird trotzdem erkannt und
@@ -171,7 +210,7 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
 ```
 cargo build --release                                       # Windows: target/release/csvlint.exe
 rustup target add x86_64-unknown-linux-musl                 # einmalig
-cargo build --release --target x86_64-unknown-linux-musl    # Linux: target/x86_64-unknown-linux-musl/release/csvlint
+cargo build --release -p csvlint-cli --target x86_64-unknown-linux-musl    # Linux: target/x86_64-unknown-linux-musl/release/csvlint
 ```
 
 Der Linux-Build läuft direkt unter Windows: statisch gegen musl gelinkt, mit dem
@@ -220,6 +259,10 @@ git push origin main v0.2.0
    - doppelte/leere Spaltennamen in der Kopfzeile
 5. **Qualität & Auslieferung** ✅ – Release-Builds Windows/Linux, v0.1.0,
    CI und Release-Workflow (GitHub Actions)
+6. **Modularisierung** ✅ – Cargo-Workspace mit `csvlint-core` (Bibliothek mit
+   `run`, Fortschritt, Abbruch) und `csvlint-cli`
+7. **GUI mit gpui** – Crate `csvlint-gui`: Datei wählen, Optionen, Befundliste
+   mit Filter nach Schwere, Fortschritt, Abbrechen, bereinigte Datei speichern
 
 ## Getroffene Entscheidungen
 - Leere Zeilen werden übersprungen und nur als Hinweis im Bericht aufgeführt.

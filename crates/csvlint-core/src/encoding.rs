@@ -3,7 +3,11 @@
 use std::borrow::Cow;
 use std::io::{self, Read};
 
-use encoding_rs::{Encoding, REPLACEMENT, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+use encoding_rs::{REPLACEMENT, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+
+/// Zeichenkodierung (aus `encoding_rs`), damit Anwendungen das Crate nicht
+/// selbst einbinden müssen.
+pub use encoding_rs::Encoding;
 
 /// Wandelt einen Kodierungsnamen in eine Kodierung um.
 ///

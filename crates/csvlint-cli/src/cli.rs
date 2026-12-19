@@ -4,10 +4,13 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::Parser;
-use encoding_rs::Encoding;
+use csvlint_core::encoding::Encoding;
 
-use crate::encoding::parse_encoding;
-use crate::types::{ColumnTypeSpec, parse_column_type_spec};
+use csvlint_core::Options;
+use csvlint_core::check::DEFAULT_MAX_RECORD_LINES;
+use csvlint_core::delimiter::parse_delimiter;
+use csvlint_core::encoding::parse_encoding;
+use csvlint_core::types::{ColumnTypeSpec, parse_column_type_spec};
 
 /// Validiert eine CSV-Datei und meldet fehlerhafte Zeilen.
 #[derive(Parser, Debug)]
@@ -70,24 +73,24 @@ pub struct Cli {
     /// Maximale Anzahl physischer Zeilen eines Datensatzes (mehrzeilige Felder in
     /// Anführungszeichen). Wird sie überschritten, gilt das Anführungszeichen als
     /// nicht geschlossen und die Prüfung setzt in der nächsten Zeile wieder auf.
-    #[arg(long, value_name = "N", default_value_t = 100)]
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_RECORD_LINES)]
     pub max_record_lines: usize,
 }
 
-/// Wandelt den Parameter für das Trennzeichen in ein Byte um.
-pub fn parse_delimiter(s: &str) -> Result<u8, String> {
-    match s {
-        "tab" | "\\t" | "\t" => Ok(b'\t'),
-        _ => {
-            let mut chars = s.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) if c.is_ascii() && c != '"' && c != '\r' && c != '\n' => {
-                    Ok(c as u8)
-                }
-                _ => Err(format!(
-                    "ungültiges Trennzeichen '{s}': erwartet wird genau ein ASCII-Zeichen oder 'tab'"
-                )),
-            }
+impl Cli {
+    /// Einstellungen für den Prüflauf (ohne `--report`, das nur die CLI betrifft).
+    pub fn options(&self) -> Options {
+        Options {
+            input: self.input.clone(),
+            delimiter: self.delimiter,
+            encoding: self.encoding,
+            out: self.out.clone(),
+            out_encoding: self.out_encoding,
+            text_column: self.text_column.clone(),
+            has_header: !self.no_header,
+            type_check: self.type_check,
+            column_types: self.column_type.clone(),
+            max_record_lines: self.max_record_lines,
         }
     }
 }
@@ -127,15 +130,6 @@ pub fn normalize_args<I: IntoIterator<Item = OsString>>(args: I) -> Vec<OsString
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn delimiter_parsing() {
-        assert_eq!(parse_delimiter(";"), Ok(b';'));
-        assert_eq!(parse_delimiter("tab"), Ok(b'\t'));
-        assert!(parse_delimiter(";;").is_err());
-        assert!(parse_delimiter("").is_err());
-        assert!(parse_delimiter("\"").is_err());
-    }
 
     #[test]
     fn single_dash_long_options() {

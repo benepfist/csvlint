@@ -1,9 +1,14 @@
-[package]
-name = "csvlint"
+[workspace]
+resolver = "3"
+members = ["crates/csvlint-core", "crates/csvlint-cli"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+publish = false
 
-[dependencies]
+[workspace.dependencies]
+csvlint-core = { path = "crates/csvlint-core" }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 encoding_rs = "0.8.44"

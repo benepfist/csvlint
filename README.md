@@ -37,7 +37,7 @@ Linux-Binary unter Windows bauen (statisch gegen musl, ohne zusätzlichen Linker
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl
+cargo build --release -p csvlint-cli --target x86_64-unknown-linux-musl
 # → target/x86_64-unknown-linux-musl/release/csvlint
 ```
 
@@ -208,10 +208,22 @@ Leere Werte passen zu jedem Typ.
 ## Entwicklung
 
 ```sh
-cargo test                              # Unit- und End-to-End-Tests
+cargo test --workspace                  # Unit- und End-to-End-Tests
 cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+Der Code ist ein Cargo-Workspace:
+
+| Crate | Inhalt |
+|---|---|
+| `crates/csvlint-core` | die gesamte Prüflogik als Bibliothek – ohne Abhängigkeit von CLI oder GUI |
+| `crates/csvlint-cli` | die Kommandozeile (Binary `csvlint`) |
+
+Eine weitere Oberfläche (geplant: GUI mit gpui) nutzt nur `csvlint-core`:
+`csvlint_core::run(&options, &control, |issue| …)` führt einen kompletten
+Prüflauf aus, meldet Befunde laufend über den Callback und lässt sich über
+`Control` beobachten und abbrechen.
 
 GitHub Actions prüft jeden Push auf `main` und jeden Pull Request
 (`.github/workflows/ci.yml`). Ein gepushter Tag `vX.Y.Z` baut die Binaries und

@@ -1,0 +1,561 @@
+//! Ein kompletter Prüflauf für eine Datei – die gemeinsame Schnittstelle für
+//! Kommandozeile und GUI.
+//!
+//! [`run`] erkennt Kodierung, Trennzeichen und Zeilenenden, lernt bei Bedarf die
+//! Spaltentypen, prüft alle Datensätze und schreibt optional die bereinigte
+//! Datei. Befunde werden schon während des Laufs an einen Callback übergeben.
+//!
+//! Fortschritt und Abbruch laufen über [`Control`]. Es lässt sich klonen und
+//! zwischen Threads teilen: Die Prüfung läuft z.B. im Hintergrund, die
+//! Oberfläche fragt regelmäßig [`Control::progress`] ab und kann jederzeit
+//! [`Control::cancel`] aufrufen.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+use anyhow::{Context, Result, bail};
+use encoding_rs::{Encoding, UTF_8};
+use encoding_rs_io::DecodeReaderBytesBuilder;
+
+use crate::delimiter;
+use crate::encoding::{self, Detected, decode_lossy};
+use crate::output::OutWriter;
+use crate::records::{self, RecordReader};
+use crate::types::{self, ColumnTypeSpec};
+use crate::validator::{self, FileBom, Issue, Summary};
+
+/// Standardwert für [`Options::max_record_lines`].
+pub const DEFAULT_MAX_RECORD_LINES: usize = 100;
+
+/// Größe der Stichprobe für die Erkennung von Kodierung und Trennzeichen.
+const SAMPLE_SIZE: u64 = 64 * 1024;
+
+/// Einstellungen eines Prüflaufs. `None` bedeutet jeweils: automatisch erkennen.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Zu prüfende CSV-Datei.
+    pub input: PathBuf,
+    /// Trennzeichen; `None` = automatisch erkennen.
+    pub delimiter: Option<u8>,
+    /// Kodierung der Eingabe; `None` = automatisch erkennen.
+    pub encoding: Option<&'static Encoding>,
+    /// Bereinigte Datei ohne fehlerhafte Zeilen schreiben.
+    pub out: Option<PathBuf>,
+    /// Kodierung der bereinigten Datei; `None` = wie die Eingabe.
+    pub out_encoding: Option<&'static Encoding>,
+    /// Freitext-Spalte (Name oder Nummer ab 1) für die Reparatur nicht
+    /// maskierter Trennzeichen.
+    pub text_column: Option<String>,
+    /// Die erste Zeile ist eine Kopfzeile.
+    pub has_header: bool,
+    /// Spaltentypen aus den Daten lernen und prüfen (zusätzlicher Durchlauf).
+    pub type_check: bool,
+    /// Vorgegebene Spaltentypen; haben Vorrang vor den erkannten.
+    pub column_types: Vec<ColumnTypeSpec>,
+    /// Maximale Anzahl physischer Zeilen eines Datensatzes.
+    pub max_record_lines: usize,
+}
+
+impl Options {
+    /// Standardeinstellungen: alles automatisch, mit Kopfzeile, ohne Typprüfung.
+    pub fn new(input: impl Into<PathBuf>) -> Self {
+        Self {
+            input: input.into(),
+            delimiter: None,
+            encoding: None,
+            out: None,
+            out_encoding: None,
+            text_column: None,
+            has_header: true,
+            type_check: false,
+            column_types: Vec::new(),
+            max_record_lines: DEFAULT_MAX_RECORD_LINES,
+        }
+    }
+}
+
+/// Rahmendaten eines Laufs: was erkannt bzw. vorgegeben wurde.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunInfo {
+    pub delimiter: u8,
+    pub delimiter_detected: bool,
+    pub encoding: &'static str,
+    pub encoding_detected: bool,
+    pub bom: bool,
+    /// Spaltentypen wurden aus den Daten erkannt (`type_check`).
+    pub types_inferred: bool,
+}
+
+/// Ergebnis eines vollständigen Laufs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub summary: Summary,
+    pub info: RunInfo,
+}
+
+impl Outcome {
+    /// Keine Fehler und keine Warnungen (Hinweise zählen nicht).
+    pub fn is_clean(&self) -> bool {
+        self.summary.is_clean()
+    }
+}
+
+/// Abschnitt eines Laufs, für die Fortschrittsanzeige.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Phase {
+    /// Noch nicht gestartet.
+    Idle = 0,
+    /// Kodierung erkennen (liest bei UTF-8-Verdacht die ganze Datei).
+    Detecting = 1,
+    /// Spaltentypen lernen (nur mit `type_check`).
+    Inferring = 2,
+    /// Datensätze prüfen und ggf. bereinigte Datei schreiben.
+    Validating = 3,
+    /// Fertig, abgebrochen oder mit Fehler beendet.
+    Finished = 4,
+}
+
+impl Phase {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Detecting,
+            2 => Self::Inferring,
+            3 => Self::Validating,
+            4 => Self::Finished,
+            _ => Self::Idle,
+        }
+    }
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Idle => "bereit",
+            Self::Detecting => "Kodierung erkennen",
+            Self::Inferring => "Spaltentypen erkennen",
+            Self::Validating => "Datensätze prüfen",
+            Self::Finished => "fertig",
+        })
+    }
+}
+
+/// Momentaufnahme des Fortschritts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    /// Im aktuellen Abschnitt gelesene Bytes der Eingabedatei.
+    pub bytes_read: u64,
+    /// Größe der Eingabedatei.
+    pub total_bytes: u64,
+}
+
+impl Progress {
+    /// Anteil des aktuellen Abschnitts zwischen 0.0 und 1.0.
+    pub fn fraction(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.bytes_read as f64 / self.total_bytes as f64).min(1.0) as f32
+        }
+    }
+}
+
+/// Steuerung eines laufenden Prüflaufs: Fortschritt abfragen, abbrechen.
+///
+/// Klone teilen denselben Zustand.
+#[derive(Debug, Clone, Default)]
+pub struct Control(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    cancelled: AtomicBool,
+    phase: AtomicU8,
+    bytes_read: AtomicU64,
+    total_bytes: AtomicU64,
+}
+
+impl Control {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bricht den Lauf beim nächsten Lesezugriff ab; [`run`] liefert dann
+    /// einen Fehler vom Typ [`Cancelled`].
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn progress(&self) -> Progress {
+        Progress {
+            phase: Phase::from_u8(self.0.phase.load(Ordering::Relaxed)),
+            bytes_read: self.0.bytes_read.load(Ordering::Relaxed),
+            total_bytes: self.0.total_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn start(&self, phase: Phase) {
+        self.0.bytes_read.store(0, Ordering::Relaxed);
+        self.0.phase.store(phase as u8, Ordering::Relaxed);
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.is_cancelled() {
+            Err(io::Error::other(Cancelled))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Fehler von [`run`], wenn der Lauf über [`Control::cancel`] abgebrochen wurde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Prüfung abgebrochen")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Prüft eine Datei vollständig.
+///
+/// Jeder Befund wird sofort an `on_issue` übergeben; gibt der Callback einen
+/// Fehler zurück, endet der Lauf mit diesem Fehler. Schlägt der Lauf fehl oder
+/// wird er abgebrochen, wird eine bereits angelegte `out`-Datei wieder entfernt.
+pub fn run(
+    opts: &Options,
+    control: &Control,
+    on_issue: impl FnMut(&Issue) -> Result<()>,
+) -> Result<Outcome> {
+    let mut out_created = false;
+    let result = run_inner(opts, control, on_issue, &mut out_created);
+    control.start(Phase::Finished);
+    result.map_err(|err| {
+        if out_created && let Some(out) = &opts.out {
+            let _ = fs::remove_file(out);
+        }
+        if control.is_cancelled() {
+            Cancelled.into()
+        } else {
+            err
+        }
+    })
+}
+
+fn run_inner(
+    opts: &Options,
+    control: &Control,
+    mut on_issue: impl FnMut(&Issue) -> Result<()>,
+    out_created: &mut bool,
+) -> Result<Outcome> {
+    if let Some(out) = &opts.out
+        && same_file(&opts.input, out)
+    {
+        bail!("die bereinigte Datei darf nicht die Eingabedatei sein");
+    }
+
+    let mut file = open_file(&opts.input)?;
+    control
+        .0
+        .total_bytes
+        .store(file.metadata()?.len(), Ordering::Relaxed);
+    let mut sample = Vec::new();
+    (&mut file).take(SAMPLE_SIZE).read_to_end(&mut sample)?;
+    file.rewind()?;
+
+    // Kodierung
+    control.start(Phase::Detecting);
+    let detected = match opts.encoding {
+        Some(encoding) => Detected::explicit(encoding, &sample),
+        None => encoding::detect(&sample, Counting::new(&mut file, control))?,
+    };
+    let source = detected.encoding;
+    let working = working_encoding(source);
+    drop(file);
+
+    // Stichprobe in der Kodierung, die der Reader liefert
+    let body = &sample[detected.bom_len..];
+    let body: Cow<[u8]> = if working == source {
+        Cow::Borrowed(body)
+    } else {
+        Cow::Owned(decode_lossy(source, body).into_owned().into_bytes())
+    };
+
+    // Trennzeichen und Zeilenumbruch
+    let delimiter = opts
+        .delimiter
+        .unwrap_or_else(|| delimiter::detect(&body).unwrap_or(b','));
+    let line_break = records::detect_line_break(&body);
+
+    let open_records = || -> Result<_> {
+        let reader = open_input(&opts.input, detected, control)?;
+        Ok(RecordReader::new(reader, delimiter, opts.max_record_lines)
+            .with_line_break(line_break)
+            .with_line_bom_stripping(working == UTF_8))
+    };
+
+    // Erster Durchlauf (nur mit type_check): Spaltentypen aus den Daten lernen
+    let inferred_types = if opts.type_check {
+        control.start(Phase::Inferring);
+        types::infer(open_records()?, working, opts.has_header)
+            .context("Eingabedatei konnte nicht gelesen werden")?
+    } else {
+        Vec::new()
+    };
+
+    let mut out = match &opts.out {
+        Some(path) => {
+            let f = File::create(path).with_context(|| {
+                format!(
+                    "Ausgabedatei '{}' kann nicht erstellt werden",
+                    path.display()
+                )
+            })?;
+            *out_created = true;
+            let target = opts.out_encoding.unwrap_or(source);
+            Some(
+                OutWriter::new(BufWriter::new(f), source, working, target)
+                    .with_cr_line_breaks(line_break == b'\r'),
+            )
+        }
+        None => None,
+    };
+
+    let config = validator::Config {
+        delimiter,
+        has_header: opts.has_header,
+        encoding: working,
+        text_column: opts.text_column.clone(),
+        inferred_types,
+        column_types: opts.column_types.clone(),
+        file_bom: detected.bom.map(|bom| FileBom {
+            bom: bom.name(),
+            read_as: detected.bom_mismatch().then(|| source.name()),
+        }),
+    };
+    control.start(Phase::Validating);
+    let records = open_records()?;
+    let summary = validator::validate(records, &config, out.as_mut(), &mut on_issue)?;
+    if let Some(out) = out {
+        out.finish()
+            .context("Ausgabedatei konnte nicht geschrieben werden")?;
+    }
+
+    Ok(Outcome {
+        summary,
+        info: RunInfo {
+            delimiter,
+            delimiter_detected: opts.delimiter.is_none(),
+            encoding: source.name(),
+            encoding_detected: opts.encoding.is_none(),
+            bom: detected.bom_len > 0,
+            types_inferred: opts.type_check,
+        },
+    })
+}
+
+/// Zeigen beide Pfade auf dieselbe vorhandene Datei?
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Kodierung der Bytes, die der Reader liefert. Nicht ASCII-kompatible
+/// Kodierungen (UTF-16 …) werden beim Lesen nach UTF-8 umkodiert, damit
+/// Trennzeichen und Zeilenenden byteweise erkannt werden.
+fn working_encoding(source: &'static Encoding) -> &'static Encoding {
+    if source.is_ascii_compatible() {
+        source
+    } else {
+        UTF_8
+    }
+}
+
+fn open_file(path: &Path) -> Result<File> {
+    File::open(path)
+        .with_context(|| format!("Datei '{}' kann nicht geöffnet werden", path.display()))
+}
+
+/// Öffnet die Eingabedatei hinter der BOM, ggf. mit Umkodierung nach UTF-8.
+fn open_input<'a>(
+    path: &Path,
+    detected: Detected,
+    control: &'a Control,
+) -> Result<Box<dyn BufRead + 'a>> {
+    let mut file = open_file(path)?;
+    file.seek(SeekFrom::Start(detected.bom_len as u64))?;
+    let file = Counting::new(file, control);
+    let source = detected.encoding;
+    Ok(if working_encoding(source) == source {
+        Box::new(BufReader::new(file))
+    } else {
+        let decoder = DecodeReaderBytesBuilder::new()
+            .encoding(Some(source))
+            .bom_sniffing(false)
+            .build(file);
+        Box::new(BufReader::new(decoder))
+    })
+}
+
+/// Zählt gelesene Bytes für die Fortschrittsanzeige und bricht auf Wunsch ab.
+struct Counting<'a, R> {
+    inner: R,
+    control: &'a Control,
+}
+
+impl<'a, R> Counting<'a, R> {
+    fn new(inner: R, control: &'a Control) -> Self {
+        Self { inner, control }
+    }
+}
+
+impl<R: Read> Read for Counting<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.control.check()?;
+        let n = self.inner.read(buf)?;
+        self.control
+            .0
+            .bytes_read
+            .fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validator::Severity;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("csvlint-core-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn run_detects_and_collects_issues() {
+        let dir = tmp("run");
+        let input = dir.join("in.csv");
+        let data = "a;b\r\n1;2\r\n3;4;5\r\n";
+        fs::write(&input, data).unwrap();
+        let mut opts = Options::new(&input);
+        opts.out = Some(dir.join("out.csv"));
+
+        let control = Control::new();
+        let mut issues = Vec::new();
+        let outcome = run(&opts, &control, |i| {
+            issues.push(i.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(outcome.info.delimiter, b';');
+        assert!(outcome.info.delimiter_detected);
+        assert_eq!(outcome.info.encoding, "UTF-8");
+        assert_eq!(outcome.summary.records, 2);
+        assert_eq!(outcome.summary.invalid, 1);
+        assert!(!outcome.is_clean());
+        assert!(issues.iter().any(|i| i.kind.severity() == Severity::Error));
+        assert_eq!(fs::read(dir.join("out.csv")).unwrap(), b"a;b\n1;2\n");
+
+        let p = control.progress();
+        assert_eq!(p.phase, Phase::Finished);
+        assert_eq!(p.total_bytes, data.len() as u64);
+    }
+
+    #[test]
+    fn progress_counts_bytes_of_last_pass() {
+        let dir = tmp("progress");
+        let input = dir.join("in.csv");
+        fs::write(&input, "a,b\n1,2,3\n").unwrap();
+        let control = Control::new();
+        assert_eq!(control.progress().phase, Phase::Idle);
+
+        // Der Callback läuft mitten in der Prüfung und sieht deren Fortschritt
+        let c = control.clone();
+        let mut seen = None;
+        run(&Options::new(&input), &control, |_| {
+            seen = Some(c.progress());
+            Ok(())
+        })
+        .unwrap();
+        let seen = seen.expect("ein Befund");
+        assert_eq!(seen.phase, Phase::Validating);
+        assert_eq!(seen.total_bytes, 10);
+        assert!(seen.bytes_read > 0 && seen.fraction() <= 1.0);
+    }
+
+    #[test]
+    fn cancel_stops_run_and_removes_partial_out() {
+        let dir = tmp("cancel");
+        let input = dir.join("in.csv");
+        let out = dir.join("out.csv");
+        let mut data = String::from("id,text\n");
+        for i in 0..200_000 {
+            data.push_str(&format!("{i},x,zu viel\n"));
+        }
+        fs::write(&input, data).unwrap();
+        let mut opts = Options::new(&input);
+        opts.delimiter = Some(b',');
+        opts.out = Some(out.clone());
+
+        let control = Control::new();
+        let c = control.clone();
+        let err = run(&opts, &control, |_| {
+            c.cancel();
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(err.is::<Cancelled>(), "{err:#}");
+        assert!(!out.exists(), "halb geschriebene Ausgabe muss weg");
+    }
+
+    #[test]
+    fn existing_out_file_is_kept_on_early_errors() {
+        let dir = tmp("early");
+        let out = dir.join("out.csv");
+        fs::write(&out, "alt").unwrap();
+        let mut opts = Options::new(dir.join("fehlt.csv"));
+        opts.out = Some(out.clone());
+        let err = run(&opts, &Control::new(), |_| Ok(())).unwrap_err();
+        assert!(format!("{err:#}").contains("kann nicht geöffnet werden"));
+        assert_eq!(fs::read(&out).unwrap(), b"alt");
+    }
+
+    #[test]
+    fn out_must_not_be_input() {
+        let dir = tmp("same");
+        let input = dir.join("in.csv");
+        fs::write(&input, "a,b\n").unwrap();
+        let mut opts = Options::new(&input);
+        opts.out = Some(input.clone());
+        assert!(run(&opts, &Control::new(), |_| Ok(())).is_err());
+        assert_eq!(fs::read(&input).unwrap(), b"a,b\n");
+    }
+
+    #[test]
+    fn options_and_control_can_move_to_another_thread() {
+        fn assert_send<T: Send + Sync + 'static>() {}
+        assert_send::<Options>();
+        assert_send::<Control>();
+        assert_send::<Outcome>();
+        assert_send::<Issue>();
+    }
+}

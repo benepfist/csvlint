@@ -6,6 +6,25 @@ pub const CANDIDATES: [u8; 4] = *b",;\t|";
 /// Maximale Anzahl Zeilen, die für die Erkennung betrachtet werden.
 const MAX_LINES: usize = 50;
 
+/// Liest ein vom Benutzer angegebenes Trennzeichen: genau ein ASCII-Zeichen
+/// (außer `"`, CR, LF) oder `tab`.
+pub fn parse_delimiter(s: &str) -> Result<u8, String> {
+    match s {
+        "tab" | "\\t" | "\t" => Ok(b'\t'),
+        _ => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii() && c != '"' && c != '\r' && c != '\n' => {
+                    Ok(c as u8)
+                }
+                _ => Err(format!(
+                    "ungültiges Trennzeichen '{s}': erwartet wird genau ein ASCII-Zeichen oder 'tab'"
+                )),
+            }
+        }
+    }
+}
+
 /// Erkennt das Trennzeichen anhand einer Stichprobe vom Dateianfang.
 ///
 /// Für jeden Kandidaten wird pro Zeile gezählt, wie oft er außerhalb von
@@ -62,6 +81,15 @@ fn mode_of(counts: &[usize]) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delimiter_parsing() {
+        assert_eq!(parse_delimiter(";"), Ok(b';'));
+        assert_eq!(parse_delimiter("tab"), Ok(b'\t'));
+        assert!(parse_delimiter(";;").is_err());
+        assert!(parse_delimiter("").is_err());
+        assert!(parse_delimiter("\"").is_err());
+    }
 
     #[test]
     fn detects_common_delimiters() {
