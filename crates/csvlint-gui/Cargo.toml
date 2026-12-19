@@ -1,0 +1,16 @@
+[package]
+name = "csvlint-gui"
+description = "Grafische Oberfläche von csvlint (gpui)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "csvlint-gui"
+path = "src/main.rs"
+
+[dependencies]
+csvlint-core.workspace = true
+anyhow.workspace = true
+gpui = "0.3.0"
+gpui_platform = "0.3.0"

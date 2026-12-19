@@ -1,14 +1,16 @@
 # csvlint
 
-Kommandozeilen-Werkzeug in Rust, das CSV-Dateien prüft, fehlerhafte Zeilen meldet
-und auf Wunsch eine bereinigte Kopie schreibt.
+Werkzeug in Rust, das CSV-Dateien prüft, fehlerhafte Zeilen meldet und auf Wunsch
+eine bereinigte Kopie schreibt – als Kommandozeilenprogramm (`csvlint`) und mit
+grafischer Oberfläche (`csvlint-gui`).
 
 - erkennt **Trennzeichen**, **Zeichenkodierung**, **Zeilenenden** und **BOM** automatisch
 - findet falsche Feldanzahl, fehlerhafte Anführungszeichen und ungültige Zeichen
 - repariert **nicht maskierte Trennzeichen** in Freitext-Spalten
 - prüft auf Wunsch **Spaltentypen** (Ganzzahl, Zahl, Datum)
 - schreibt gültige Zeilen **byte-genau** in eine neue Datei – mit Linux-Zeilenenden und ohne BOM
-- ein einzelnes Binary ohne Abhängigkeiten für Windows und Linux
+- Kommandozeile als einzelnes Binary ohne Abhängigkeiten für Windows und Linux
+- grafische Oberfläche mit Befundliste, Filter, Fortschritt und Abbrechen
 
 ## Installation
 
@@ -16,22 +18,26 @@ und auf Wunsch eine bereinigte Kopie schreibt.
 
 Auf der Release-Seite des Repositorys liegen Archive für
 
-| Plattform | Datei |
-|---|---|
-| Linux x86_64 (statisch, jede Distribution) | `csvlint-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` |
-| Windows x86_64 | `csvlint-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
+| Plattform | Datei | Inhalt |
+|---|---|---|
+| Windows x86_64 | `csvlint-vX.Y.Z-x86_64-pc-windows-msvc.zip` | `csvlint.exe`, `csvlint-gui.exe` |
+| Linux x86_64 (statisch, jede Distribution) | `csvlint-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` | `csvlint` |
+| Linux x86_64 (glibc) | `csvlint-gui-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | `csvlint-gui` |
 
-Zu jedem Archiv gibt es eine `.sha256`-Datei mit der Prüfsumme. Das Binary
-`csvlint` bzw. `csvlint.exe` auspacken und in einen Ordner im `PATH` legen.
+Zu jedem Archiv gibt es eine `.sha256`-Datei mit der Prüfsumme. Die Programme
+auspacken und in einen Ordner im `PATH` legen. Die GUI braucht unter Linux eine
+grafische Sitzung (X11 oder Wayland) und einen Grafiktreiber mit Vulkan.
 
 ### Aus dem Quellcode
 
 Voraussetzung: [Rust](https://rustup.rs) (stable).
 
 ```sh
-cargo build --release
-# → target/release/csvlint(.exe)
+cargo build --release -p csvlint-cli   # → target/release/csvlint(.exe)
+cargo build --release -p csvlint-gui   # → target/release/csvlint-gui(.exe)
 ```
+
+Die GUI nutzt [gpui](https://gpui.rs); der erste Build dauert einige Minuten.
 
 Linux-Binary unter Windows bauen (statisch gegen musl, ohne zusätzlichen Linker):
 
@@ -60,6 +66,31 @@ csvlint daten.csv -t Beschreibung -c Betrag=zahl,Datum=datum -out sauber.csv
 
 Lange Optionen funktionieren mit einem oder zwei Bindestrichen:
 `-out` und `--out` sind gleichwertig.
+
+## Grafische Oberfläche
+
+![csvlint-gui mit der Beispieldatei](docs/gui.png)
+
+```sh
+csvlint-gui                  # Fenster öffnen, Datei wählen oder hineinziehen
+csvlint-gui daten.csv        # Datei direkt öffnen und prüfen
+```
+
+- **Datei öffnen** über die Schaltfläche oder per Drag & Drop. Die Prüfung startet
+  sofort; Kodierung, Trennzeichen und Zeilenenden werden erkannt.
+- **Einstellungen** links: Trennzeichen, Kodierung, Kopfzeile und Typprüfung.
+  Jede Änderung prüft die Datei sofort neu.
+- **Spalten:** „Freitext“ wählt die Spalte für die Reparatur nicht maskierter
+  Trennzeichen (wie `--text-column`). Ein Klick auf den Typ schaltet durch
+  Text, Ganzzahl, Zahl, Datum (wie `--column-type`); mit Typprüfung steht dort
+  der erkannte Typ.
+- **Befunde** erscheinen schon während der Prüfung. Fehler, Warnungen und
+  Hinweise lassen sich einzeln ein- und ausblenden; ein Klick auf eine Zeile
+  zeigt Meldung und Inhalt vollständig.
+- **Bereinigte Datei speichern…** schreibt dieselbe Datei wie `--out`,
+  **Bericht speichern…** denselben Textbericht wie `--report`.
+- Große Dateien: Fortschrittsbalken und **Abbrechen**; eine abgebrochene
+  bereinigte Datei wird nicht geschrieben.
 
 ## Beispiel
 
@@ -219,8 +250,9 @@ Der Code ist ein Cargo-Workspace:
 |---|---|
 | `crates/csvlint-core` | die gesamte Prüflogik als Bibliothek – ohne Abhängigkeit von CLI oder GUI |
 | `crates/csvlint-cli` | die Kommandozeile (Binary `csvlint`) |
+| `crates/csvlint-gui` | die grafische Oberfläche mit gpui (Binary `csvlint-gui`) |
 
-Eine weitere Oberfläche (geplant: GUI mit gpui) nutzt nur `csvlint-core`:
+CLI und GUI nutzen nur `csvlint-core`:
 `csvlint_core::run(&options, &control, |issue| …)` führt einen kompletten
 Prüflauf aus, meldet Befunde laufend über den Callback und lässt sich über
 `Control` beobachten und abbrechen.

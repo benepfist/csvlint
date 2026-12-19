@@ -34,6 +34,8 @@ pub mod report;
 pub mod types;
 pub mod validator;
 
-pub use check::{Cancelled, Control, Options, Outcome, Phase, Progress, RunInfo, run};
+pub use check::{
+    Cancelled, Control, FileInfo, Options, Outcome, Phase, Progress, RunInfo, inspect, run,
+};
 pub use types::{ColumnType, ColumnTypeSpec};
 pub use validator::{ColumnInfo, Issue, IssueKind, Severity, Summary};

@@ -25,7 +25,7 @@ use encoding_rs_io::DecodeReaderBytesBuilder;
 use crate::delimiter;
 use crate::encoding::{self, Detected, decode_lossy};
 use crate::output::OutWriter;
-use crate::records::{self, RecordReader};
+use crate::records::{self, Item, RecordReader};
 use crate::types::{self, ColumnTypeSpec};
 use crate::validator::{self, FileBom, Issue, Summary};
 
@@ -266,45 +266,16 @@ fn run_inner(
         bail!("die bereinigte Datei darf nicht die Eingabedatei sein");
     }
 
-    let mut file = open_file(&opts.input)?;
-    control
-        .0
-        .total_bytes
-        .store(file.metadata()?.len(), Ordering::Relaxed);
-    let mut sample = Vec::new();
-    (&mut file).take(SAMPLE_SIZE).read_to_end(&mut sample)?;
-    file.rewind()?;
-
-    // Kodierung
-    control.start(Phase::Detecting);
-    let detected = match opts.encoding {
-        Some(encoding) => Detected::explicit(encoding, &sample),
-        None => encoding::detect(&sample, Counting::new(&mut file, control))?,
-    };
-    let source = detected.encoding;
-    let working = working_encoding(source);
-    drop(file);
-
-    // Stichprobe in der Kodierung, die der Reader liefert
-    let body = &sample[detected.bom_len..];
-    let body: Cow<[u8]> = if working == source {
-        Cow::Borrowed(body)
-    } else {
-        Cow::Owned(decode_lossy(source, body).into_owned().into_bytes())
-    };
-
-    // Trennzeichen und Zeilenumbruch
-    let delimiter = opts
-        .delimiter
-        .unwrap_or_else(|| delimiter::detect(&body).unwrap_or(b','));
-    let line_break = records::detect_line_break(&body);
-
-    let open_records = || -> Result<_> {
-        let reader = open_input(&opts.input, detected, control)?;
-        Ok(RecordReader::new(reader, delimiter, opts.max_record_lines)
-            .with_line_break(line_break)
-            .with_line_bom_stripping(working == UTF_8))
-    };
+    let input = Input::detect(opts, control)?;
+    let Input {
+        detected,
+        source,
+        working,
+        delimiter,
+        line_break,
+        ..
+    } = input;
+    let open_records = || input.records(opts, control);
 
     // Erster Durchlauf (nur mit type_check): Spaltentypen aus den Daten lernen
     let inferred_types = if opts.type_check {
@@ -364,6 +335,141 @@ fn run_inner(
             types_inferred: opts.type_check,
         },
     })
+}
+
+/// Vorschau einer Datei vor dem Prüflauf: erkannte Einstellungen und Spalten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    /// Größe in Bytes.
+    pub size: u64,
+    pub encoding: &'static str,
+    pub bom: bool,
+    pub delimiter: u8,
+    /// Spaltennamen aus der Kopfzeile; ohne Kopfzeile „Spalte 1“, „Spalte 2“ …
+    /// Leer, wenn die Datei keinen lesbaren ersten Datensatz hat.
+    pub columns: Vec<String>,
+}
+
+/// Erkennt Kodierung und Trennzeichen (wie [`run`], Vorgaben in `opts` haben
+/// Vorrang) und liest die Spalten aus dem ersten Datensatz. Gedacht für
+/// Oberflächen, die vor dem Lauf Spalten zur Auswahl anbieten.
+///
+/// Ohne vorgegebene Kodierung wird für die UTF-8-Prüfung die ganze Datei
+/// gelesen; das kann über `control` beobachtet und abgebrochen werden.
+pub fn inspect(opts: &Options, control: &Control) -> Result<FileInfo> {
+    let result = (|| {
+        let input = Input::detect(opts, control)?;
+        let mut records = input.records(opts, control)?;
+        let mut columns = Vec::new();
+        while let Some(item) = records.next_item()? {
+            match item {
+                Item::Empty { .. } => continue,
+                Item::Record { raw, parsed, .. } => {
+                    columns = parsed
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            let name = types::field_value(input.working, &raw, f);
+                            let name = name.trim();
+                            if opts.has_header && !name.is_empty() {
+                                name.to_string()
+                            } else {
+                                format!("Spalte {}", i + 1)
+                            }
+                        })
+                        .collect();
+                }
+                Item::Unclosed { .. } => {}
+            }
+            break;
+        }
+        Ok(FileInfo {
+            size: control.progress().total_bytes,
+            encoding: input.source.name(),
+            bom: input.detected.bom_len > 0,
+            delimiter: input.delimiter,
+            columns,
+        })
+    })();
+    control.start(Phase::Finished);
+    result.map_err(|err| {
+        if control.is_cancelled() {
+            Cancelled.into()
+        } else {
+            err
+        }
+    })
+}
+
+/// Erkannte bzw. vorgegebene Eigenschaften der Eingabedatei.
+#[derive(Clone, Copy)]
+struct Input {
+    detected: Detected,
+    /// Kodierung der Datei.
+    source: &'static Encoding,
+    /// Kodierung der Bytes, die der Reader liefert.
+    working: &'static Encoding,
+    delimiter: u8,
+    line_break: u8,
+}
+
+impl Input {
+    fn detect(opts: &Options, control: &Control) -> Result<Self> {
+        let mut file = open_file(&opts.input)?;
+        control
+            .0
+            .total_bytes
+            .store(file.metadata()?.len(), Ordering::Relaxed);
+        let mut sample = Vec::new();
+        (&mut file).take(SAMPLE_SIZE).read_to_end(&mut sample)?;
+        file.rewind()?;
+
+        // Kodierung
+        control.start(Phase::Detecting);
+        let detected = match opts.encoding {
+            Some(encoding) => Detected::explicit(encoding, &sample),
+            None => encoding::detect(&sample, Counting::new(&mut file, control))?,
+        };
+        let source = detected.encoding;
+        let working = working_encoding(source);
+
+        // Stichprobe in der Kodierung, die der Reader liefert
+        let body = &sample[detected.bom_len..];
+        let body: Cow<[u8]> = if working == source {
+            Cow::Borrowed(body)
+        } else {
+            Cow::Owned(decode_lossy(source, body).into_owned().into_bytes())
+        };
+
+        // Trennzeichen und Zeilenumbruch
+        let delimiter = opts
+            .delimiter
+            .unwrap_or_else(|| delimiter::detect(&body).unwrap_or(b','));
+        let line_break = records::detect_line_break(&body);
+
+        Ok(Self {
+            detected,
+            source,
+            working,
+            delimiter,
+            line_break,
+        })
+    }
+
+    /// Öffnet die Datei für einen Durchlauf über alle Datensätze.
+    fn records<'a>(
+        &self,
+        opts: &Options,
+        control: &'a Control,
+    ) -> Result<RecordReader<Box<dyn BufRead + 'a>>> {
+        let reader = open_input(&opts.input, self.detected, control)?;
+        Ok(
+            RecordReader::new(reader, self.delimiter, opts.max_record_lines)
+                .with_line_break(self.line_break)
+                .with_line_bom_stripping(self.working == UTF_8),
+        )
+    }
 }
 
 /// Zeigen beide Pfade auf dieselbe vorhandene Datei?
@@ -548,6 +654,34 @@ mod tests {
         opts.out = Some(input.clone());
         assert!(run(&opts, &Control::new(), |_| Ok(())).is_err());
         assert_eq!(fs::read(&input).unwrap(), b"a,b\n");
+    }
+
+    #[test]
+    fn inspect_reads_columns_without_full_run() {
+        let dir = tmp("inspect");
+        let input = dir.join("in.csv");
+        fs::write(
+            &input,
+            "\u{feff}\n id ;\"Beschreibung; lang\";;Betrag\n1;2;3;4\n",
+        )
+        .unwrap();
+
+        let info = inspect(&Options::new(&input), &Control::new()).unwrap();
+        assert_eq!(info.encoding, "UTF-8");
+        assert!(info.bom);
+        assert_eq!(info.delimiter, b';');
+        assert_eq!(
+            info.columns,
+            ["id", "Beschreibung; lang", "Spalte 3", "Betrag"]
+        );
+
+        let mut opts = Options::new(&input);
+        opts.has_header = false;
+        let info = inspect(&opts, &Control::new()).unwrap();
+        assert_eq!(
+            info.columns,
+            ["Spalte 1", "Spalte 2", "Spalte 3", "Spalte 4"]
+        );
     }
 
     #[test]

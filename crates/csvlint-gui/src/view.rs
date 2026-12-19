@@ -1,0 +1,1067 @@
+//! Hauptfenster: Datei wählen, Einstellungen, Befundliste, Speichern.
+//!
+//! Ablauf: Nach dem Öffnen einer Datei erkennt ein Hintergrund-Job Kodierung,
+//! Trennzeichen und Spalten ([`Kind::Inspect`]), danach wird sofort geprüft
+//! ([`Kind::Check`]). Ändert sich eine Einstellung, wird der laufende Job
+//! abgebrochen und neu gestartet. Speichern der bereinigten Datei ist ein
+//! Prüflauf mit `out`, der Bericht ein eigener Lauf, der die Textausgabe der
+//! CLI in eine Datei schreibt.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use csvlint_core::report::{describe_eol, display_delimiter};
+use csvlint_core::{FileInfo, Issue, Outcome, Phase, Severity};
+use gpui::{
+    AnyElement, Context, ExternalPaths, FontWeight, PathPromptOptions, SharedString,
+    UniformListScrollHandle, Window, div, prelude::*, px, relative, rgb, uniform_list,
+};
+
+use crate::job::{Done, Job, Kind};
+use crate::settings::{
+    Choice, DelimiterChoice, EncodingChoice, OutEncodingChoice, Settings, next_column_type,
+};
+use crate::theme::{self, *};
+
+/// Wie oft die Oberfläche neue Befunde und den Fortschritt abholt.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Höhe einer Zeile der Befundliste (für die virtualisierte Liste fest).
+const ROW_HEIGHT: f32 = 26.;
+
+/// Schweregrade in Anzeigereihenfolge.
+const SEVERITIES: [Severity; 3] = [Severity::Error, Severity::Warning, Severity::Info];
+
+fn severity_index(s: Severity) -> usize {
+    match s {
+        Severity::Error => 0,
+        Severity::Warning => 1,
+        Severity::Info => 2,
+    }
+}
+
+fn severity_plural(s: Severity) -> &'static str {
+    match s {
+        Severity::Error => "Fehler",
+        Severity::Warning => "Warnungen",
+        Severity::Info => "Hinweise",
+    }
+}
+
+/// Die Meldungen aus dem Core nennen CLI-Optionen; in der GUI heißen die
+/// Bedienelemente anders.
+fn gui_wording(text: &str) -> String {
+    text.replace("siehe --text-column", "Freitext-Spalte festlegen")
+        .replace("(--out schreibt LF)", "(bereinigte Datei erhält LF)")
+        .replace("--out schreibt ohne BOM", "bereinigte Datei ohne BOM")
+        .replace(" (--encoding)", "")
+}
+
+/// Statuszeile unten im Fenster.
+enum Message {
+    Success(String),
+    Error(String),
+}
+
+pub struct CsvLint {
+    input: Option<PathBuf>,
+    info: Option<FileInfo>,
+    settings: Settings,
+    job: Option<Job>,
+    /// Nach der Erkennung automatisch prüfen.
+    check_after_inspect: bool,
+    /// Ziel der bereinigten Datei des laufenden Prüflaufs.
+    out_path: Option<PathBuf>,
+    polling: bool,
+
+    issues: Vec<Issue>,
+    counts: [usize; 3],
+    /// Anzeige je Schwere ein/aus (Reihenfolge wie [`SEVERITIES`]).
+    shown: [bool; 3],
+    /// Indizes der angezeigten Befunde in `issues`.
+    visible: Vec<usize>,
+    selected: Option<usize>,
+    outcome: Option<Outcome>,
+    message: Option<Message>,
+    list_scroll: UniformListScrollHandle,
+    window_title: String,
+}
+
+impl CsvLint {
+    pub fn new() -> Self {
+        Self {
+            input: None,
+            info: None,
+            settings: Settings::default(),
+            job: None,
+            check_after_inspect: false,
+            out_path: None,
+            polling: false,
+            issues: Vec::new(),
+            counts: [0; 3],
+            shown: [true; 3],
+            visible: Vec::new(),
+            selected: None,
+            outcome: None,
+            message: None,
+            list_scroll: UniformListScrollHandle::new(),
+            window_title: String::new(),
+        }
+    }
+
+    // ---------------------------------------------------------------- Abläufe
+
+    /// Öffnet eine Datei: Erkennung, danach Prüfung.
+    pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.input = Some(path);
+        self.info = None;
+        self.settings.text_column = None;
+        self.settings.column_types.clear();
+        self.clear_results();
+        self.message = None;
+        self.inspect(cx);
+    }
+
+    fn inspect(&mut self, cx: &mut Context<Self>) {
+        self.check_after_inspect = true;
+        self.start(Kind::Inspect, None, cx);
+    }
+
+    fn check(&mut self, cx: &mut Context<Self>) {
+        if self.info.is_some() {
+            self.start(Kind::Check, None, cx);
+        } else {
+            // Erkennung lief noch nicht oder schlug fehl: erst erkennen
+            self.inspect(cx);
+        }
+    }
+
+    /// Startet einen Job; ein laufender wird abgebrochen.
+    fn start(&mut self, kind: Kind, out: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(input) = &self.input else { return };
+        if let Some(job) = self.job.take() {
+            job.control.cancel();
+        }
+        let mut opts = self.settings.options(input);
+        opts.out = out.clone();
+        if kind == Kind::Check {
+            self.clear_results();
+        }
+        self.out_path = out;
+        self.job = Some(Job::start(kind, opts));
+        self.ensure_polling(cx);
+        cx.notify();
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.job {
+            job.control.cancel();
+            self.check_after_inspect = false;
+        }
+        cx.notify();
+    }
+
+    fn ensure_polling(&mut self, cx: &mut Context<Self>) {
+        if self.polling {
+            return;
+        }
+        self.polling = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let keep = this.update(cx, |this, cx| this.poll(cx)).unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Holt neue Befunde und das Ende des Jobs ab. `false` = nichts mehr zu tun.
+    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(job) = &self.job else {
+            self.polling = false;
+            return false;
+        };
+        let kind = job.kind.clone();
+        let (issues, done) = job.poll();
+        if !issues.is_empty() {
+            for issue in issues {
+                let i = severity_index(issue.kind.severity());
+                self.counts[i] += 1;
+                if self.shown[i] {
+                    self.visible.push(self.issues.len());
+                }
+                self.issues.push(issue);
+            }
+        }
+        cx.notify();
+        let Some(done) = done else { return true };
+
+        self.job = None;
+        match done {
+            Done::Inspected(info) => {
+                let old = self.info.as_ref().map(|i| i.columns.clone());
+                self.settings
+                    .columns_changed(old.as_deref().unwrap_or(&[]), &info.columns);
+                self.info = Some(info);
+                if self.check_after_inspect {
+                    self.start(Kind::Check, None, cx);
+                }
+            }
+            Done::Checked(outcome) => {
+                self.outcome = Some(outcome);
+                self.message = self.out_path.take().map(|p| {
+                    Message::Success(format!("Bereinigte Datei gespeichert: {}", p.display()))
+                });
+            }
+            Done::Reported(path) => {
+                self.message = Some(Message::Success(format!(
+                    "Bericht gespeichert: {}",
+                    path.display()
+                )));
+            }
+            Done::Cancelled => {
+                self.message = Some(Message::Error(match kind {
+                    Kind::Report(_) => "Speichern des Berichts abgebrochen".into(),
+                    _ if self.out_path.take().is_some() => {
+                        "Speichern abgebrochen, es wurde keine Datei geschrieben".into()
+                    }
+                    _ => "Prüfung abgebrochen".into(),
+                }));
+            }
+            Done::Failed(err) => {
+                self.out_path = None;
+                self.message = Some(Message::Error(err));
+            }
+        }
+        let keep = self.job.is_some();
+        self.polling = keep;
+        keep
+    }
+
+    fn clear_results(&mut self) {
+        self.issues.clear();
+        self.visible.clear();
+        self.counts = [0; 3];
+        self.selected = None;
+        self.outcome = None;
+        self.list_scroll = UniformListScrollHandle::new();
+    }
+
+    fn toggle_severity(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.shown[i] = !self.shown[i];
+        self.visible = (0..self.issues.len())
+            .filter(|&ix| self.shown[severity_index(self.issues[ix].kind.severity())])
+            .collect();
+        cx.notify();
+    }
+
+    fn prompt_open(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Öffnen".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                this.update(cx, |this, cx| this.open(path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Fragt nach dem Ziel und startet `make(Pfad)`.
+    fn prompt_save(
+        &mut self,
+        suffix: &str,
+        extension: &str,
+        make: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = &self.input else { return };
+        let dir = input.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let stem = input
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "datei".into());
+        let name = format!("{stem}_{suffix}.{extension}");
+        let rx = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                this.update(cx, |this, cx| make(this, path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn save_cleaned(&mut self, cx: &mut Context<Self>) {
+        self.prompt_save(
+            "bereinigt",
+            "csv",
+            |this, path, cx| this.start(Kind::Check, Some(path), cx),
+            cx,
+        );
+    }
+
+    fn save_report(&mut self, cx: &mut Context<Self>) {
+        self.prompt_save(
+            "bericht",
+            "txt",
+            |this, path, cx| this.start(Kind::Report(path), None, cx),
+            cx,
+        );
+    }
+
+    // ------------------------------------------------------------- Darstellung
+
+    fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn update_title(&mut self, window: &mut Window) {
+        let title = match &self.input {
+            Some(p) => format!(
+                "{} – csvlint",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            None => "csvlint".to_string(),
+        };
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+    }
+
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_file = self.input.is_some();
+        let can_save = has_file && self.info.is_some() && !self.busy();
+        let file_label: SharedString = match &self.input {
+            Some(p) => p.display().to_string().into(),
+            None => "Keine Datei geöffnet".into(),
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .bg(rgb(PANEL))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                primary_button("open", "Datei öffnen…", true)
+                    .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(if has_file { TEXT } else { MUTED }))
+                    .child(file_label),
+            )
+            .child(
+                button("check", "Erneut prüfen", has_file && !self.busy())
+                    .when(has_file && !self.busy(), |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| this.check(cx)))
+                    }),
+            )
+            .child(
+                button("save-out", "Bereinigte Datei speichern…", can_save).when(can_save, |b| {
+                    b.on_click(cx.listener(|this, _, _, cx| this.save_cleaned(cx)))
+                }),
+            )
+            .child(
+                button("save-report", "Bericht speichern…", can_save).when(can_save, |b| {
+                    b.on_click(cx.listener(|this, _, _, cx| this.save_report(cx)))
+                }),
+            )
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.settings.clone();
+        div()
+            .id("sidebar")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(300.))
+            .h_full()
+            .gap_4()
+            .p_3()
+            .overflow_y_scroll()
+            .bg(rgb(PANEL))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .child(self.choice_group(
+                "Trennzeichen",
+                "delimiter",
+                s.delimiter,
+                |this, v, cx| {
+                    this.settings.delimiter = v;
+                    this.inspect(cx);
+                },
+                cx,
+            ))
+            .child(self.choice_group(
+                "Kodierung der Datei",
+                "encoding",
+                s.encoding,
+                |this, v, cx| {
+                    this.settings.encoding = v;
+                    this.inspect(cx);
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(theme::section_title("Prüfung"))
+                    .child(
+                        checkbox("has-header", "Erste Zeile ist Kopfzeile", s.has_header).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.has_header = !this.settings.has_header;
+                                this.inspect(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        checkbox(
+                            "type-check",
+                            "Spaltentypen erkennen und prüfen",
+                            s.type_check,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.type_check = !this.settings.type_check;
+                            this.check(cx);
+                        })),
+                    ),
+            )
+            .child(self.render_columns(cx))
+            .child(self.choice_group(
+                "Kodierung der bereinigten Datei",
+                "out-encoding",
+                s.out_encoding,
+                |this, v: OutEncodingChoice, cx| {
+                    this.settings.out_encoding = v;
+                    cx.notify();
+                },
+                cx,
+            ))
+    }
+
+    /// Umschaltgruppe für eine Auswahl.
+    fn choice_group<C: Choice>(
+        &self,
+        title: &'static str,
+        id: &'static str,
+        current: C,
+        on_change: impl Fn(&mut Self, C, &mut Context<Self>) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(theme::section_title(title))
+            .child(
+                theme::segmented().children(C::ALL.iter().enumerate().map(|(i, &value)| {
+                    let on_change = on_change.clone();
+                    segment((id, i), value.label(), value == current).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if value != current {
+                                on_change(this, value, cx);
+                            }
+                        },
+                    ))
+                })),
+            )
+    }
+
+    fn render_columns(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let columns = self
+            .info
+            .as_ref()
+            .map(|i| i.columns.clone())
+            .unwrap_or_default();
+        let inferred = self
+            .outcome
+            .as_ref()
+            .filter(|o| o.info.types_inferred)
+            .map(|o| &o.summary.columns);
+        let rows: Vec<AnyElement> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let is_text = self.settings.text_column == Some(i);
+                let given = self.settings.column_types.get(i).copied().flatten();
+                let type_label: SharedString = match (given, inferred.and_then(|c| c.get(i))) {
+                    (Some(ty), _) => ty.to_string().into(),
+                    (None, Some(c)) => format!("auto: {}", c.ty).into(),
+                    (None, None) => "Typ –".into(),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(name.clone()),
+                    )
+                    .child(
+                        segment(("free-text", i), "Freitext", is_text)
+                            .text_xs()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(if is_text { ACCENT } else { BORDER }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.text_column = (!is_text).then_some(i);
+                                this.check(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("column-type", i))
+                            .w(px(104.))
+                            .truncate()
+                            .flex_none()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .text_xs()
+                            .text_color(rgb(if given.is_some() { TEXT } else { MUTED }))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .child(type_label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ty) = this.settings.column_types.get_mut(i) {
+                                    *ty = next_column_type(*ty);
+                                    this.check(cx);
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(theme::section_title("Spalten"))
+            .when(rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("Nach dem Öffnen einer Datei stehen hier ihre Spalten."),
+                )
+            })
+            .when(!rows.is_empty(), |d| {
+                d.child(div().text_xs().text_color(rgb(MUTED)).child(
+                    "Freitext: nicht maskierte Trennzeichen reparieren. Typ: klicken zum Vorgeben.",
+                ))
+                .children(rows)
+            })
+    }
+
+    fn render_summary(&self) -> impl IntoElement {
+        let mut details: Vec<String> = Vec::new();
+        if let Some(info) = &self.info {
+            let enc_auto = self.settings.encoding == EncodingChoice::Auto;
+            let delim_auto = self.settings.delimiter == DelimiterChoice::Auto;
+            details.push(format!(
+                "Kodierung {}{}{}",
+                info.encoding,
+                if info.bom { " mit BOM" } else { "" },
+                if enc_auto { " (erkannt)" } else { "" }
+            ));
+            details.push(format!(
+                "Trennzeichen {}{}",
+                display_delimiter(info.delimiter),
+                if delim_auto { " (erkannt)" } else { "" }
+            ));
+        }
+        if let Some(o) = &self.outcome {
+            details.push(format!("Zeilenenden {}", describe_eol(&o.summary.eol)));
+            if o.summary.empty_lines > 0 {
+                details.push(match o.summary.empty_lines {
+                    1 => "1 leere Zeile übersprungen".to_string(),
+                    n => format!("{n} leere Zeilen übersprungen"),
+                });
+            }
+        }
+
+        let stats = self.outcome.as_ref().map(|o| {
+            let s = &o.summary;
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(theme::stat("Datensätze", s.records, TEXT))
+                .child(theme::stat("gültig", s.valid, OK))
+                .child(theme::stat(
+                    "repariert",
+                    s.repaired,
+                    if s.repaired > 0 { WARNING } else { MUTED },
+                ))
+                .child(theme::stat(
+                    "fehlerhaft",
+                    s.invalid,
+                    if s.invalid > 0 { ERROR } else { MUTED },
+                ))
+                .child(theme::stat(
+                    "Typ-Warnungen",
+                    s.type_warnings,
+                    if s.type_warnings > 0 { WARNING } else { MUTED },
+                ))
+        });
+
+        let verdict = self.outcome.as_ref().map(|o| {
+            let (text, fg, bg) = if o.is_clean() {
+                ("Keine Fehler und Warnungen", OK, OK_BG)
+            } else {
+                ("Die Datei hat Fehler oder Warnungen", ERROR, ERROR_BG)
+            };
+            div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(bg))
+                .text_color(rgb(fg))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text)
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_2()
+            .p_3()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div().flex().items_center().gap_3().children(verdict).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(details.join("  ·  ")),
+                ),
+            )
+            .children(stats)
+    }
+
+    fn render_filters(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .children(SEVERITIES.iter().enumerate().map(|(i, &sev)| {
+                let (fg, bg) = severity_colors(sev);
+                let on = self.shown[i];
+                div()
+                    .id(("filter", i))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if on { fg } else { BORDER }))
+                    .bg(rgb(if on { bg } else { PANEL }))
+                    .text_color(rgb(if on { fg } else { MUTED }))
+                    .text_sm()
+                    .cursor_pointer()
+                    .child(format!("{} {}", self.counts[i], severity_plural(sev)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_severity(i, cx)))
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Klicken blendet ein/aus"),
+            )
+    }
+
+    fn render_issue_rows(
+        &mut self,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        range
+            .filter_map(|row| {
+                let ix = *self.visible.get(row)?;
+                let issue = &self.issues[ix];
+                let sev = issue.kind.severity();
+                let (fg, bg) = severity_colors(sev);
+                let selected = self.selected == Some(ix);
+                Some(
+                    div()
+                        .id(("issue", ix))
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .h(px(ROW_HEIGHT))
+                        .px_3()
+                        .text_sm()
+                        .border_b_1()
+                        .border_color(rgb(HOVER))
+                        .cursor_pointer()
+                        .when(selected, |r| r.bg(rgb(SELECTED)))
+                        .when(!selected, |r| r.hover(|s| s.bg(rgb(HOVER))))
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .flex_none()
+                                .text_right()
+                                .font_family(mono_font())
+                                .text_color(rgb(MUTED))
+                                .child(issue.line.to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(70.))
+                                .flex_none()
+                                .flex()
+                                .justify_center()
+                                .rounded(px(3.))
+                                .bg(rgb(bg))
+                                .text_color(rgb(fg))
+                                .text_xs()
+                                .child(sev.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(gui_wording(&issue.kind.to_string())),
+                        )
+                        .child(
+                            div()
+                                .w(relative(0.35))
+                                .flex_none()
+                                .truncate()
+                                .font_family(mono_font())
+                                .text_color(rgb(MUTED))
+                                .child(issue.content.clone()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected = Some(ix);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    fn render_issues(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = div()
+            .flex()
+            .flex_none()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(MUTED))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(div().w(px(64.)).flex_none().text_right().child("Zeile"))
+            .child(
+                div()
+                    .w(px(70.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child("Schwere"),
+            )
+            .child(div().flex_1().child("Meldung"))
+            .child(div().w(relative(0.35)).flex_none().child("Inhalt"));
+
+        let body: AnyElement = if self.visible.is_empty() {
+            let text = if self.busy() {
+                ""
+            } else if self.outcome.is_some() && self.issues.is_empty() {
+                "Keine Befunde."
+            } else if self.outcome.is_some() {
+                "Alle Befunde sind ausgeblendet."
+            } else {
+                ""
+            };
+            div()
+                .flex_1()
+                .flex()
+                .justify_center()
+                .pt_8()
+                .text_color(rgb(MUTED))
+                .child(text)
+                .into_any_element()
+        } else {
+            uniform_list(
+                "issues",
+                self.visible.len(),
+                cx.processor(|this, range: Range<usize>, _window, cx| {
+                    this.render_issue_rows(range, cx)
+                }),
+            )
+            .track_scroll(&self.list_scroll)
+            .flex_1()
+            .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .mx_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+    }
+
+    fn render_detail(&self) -> Option<impl IntoElement> {
+        let issue = self.issues.get(self.selected?)?;
+        let (fg, _) = severity_colors(issue.kind.severity());
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_1()
+                .mx_3()
+                .mt_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(PANEL))
+                .text_sm()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(fg))
+                        .child(format!("Zeile {} · {}", issue.line, issue.kind.severity())),
+                )
+                .child(gui_wording(&issue.kind.to_string()))
+                .when(!issue.content.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .p_2()
+                            .rounded(px(3.))
+                            .bg(rgb(BG))
+                            .font_family(mono_font())
+                            .child(issue.content.clone()),
+                    )
+                }),
+        )
+    }
+
+    fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .h(px(36.))
+            .px_3()
+            .mt_2()
+            .bg(rgb(PANEL))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_sm();
+
+        if let Some(job) = &self.job {
+            let p = job.control.progress();
+            let label = match (&job.kind, p.phase) {
+                (Kind::Report(_), _) => "Bericht schreiben".to_string(),
+                (Kind::Check, Phase::Validating) if self.out_path.is_some() => {
+                    "Bereinigte Datei schreiben".to_string()
+                }
+                (_, phase) => phase.to_string(),
+            };
+            let fraction = p.fraction();
+            return bar
+                .child(format!("{label} … {:.0} %", fraction * 100.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(rgb(HOVER))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_full()
+                                .bg(rgb(ACCENT)),
+                        ),
+                )
+                .child(
+                    button("cancel", "Abbrechen", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                )
+                .into_any_element();
+        }
+
+        match &self.message {
+            Some(Message::Success(text)) => bar
+                .text_color(rgb(OK))
+                .child(div().truncate().child(text.clone()))
+                .into_any_element(),
+            Some(Message::Error(text)) => bar
+                .text_color(rgb(ERROR))
+                .child(div().truncate().child(text.clone()))
+                .into_any_element(),
+            None => bar
+                .text_color(rgb(MUTED))
+                .child("Bereit")
+                .into_any_element(),
+        }
+    }
+
+    fn render_welcome(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .m_3()
+            .rounded_lg()
+            .border_2()
+            .border_dashed()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("CSV-Datei hierher ziehen"),
+            )
+            .child(div().text_color(rgb(MUTED)).child("oder"))
+            .child(
+                primary_button("open-welcome", "Datei öffnen…", true)
+                    .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Kodierung, Trennzeichen und Zeilenenden werden automatisch erkannt."),
+            )
+    }
+}
+
+impl Render for CsvLint {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_title(window);
+
+        let main: AnyElement = if self.input.is_none() {
+            self.render_welcome(cx).into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(self.render_summary())
+                .child(self.render_filters(cx))
+                .child(self.render_issues(cx))
+                .children(self.render_detail())
+                .into_any_element()
+        };
+
+        div()
+            .id("root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if let Some(path) = paths.paths().first() {
+                    this.open(path.clone(), cx);
+                }
+            }))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(SELECTED)))
+            .child(self.render_toolbar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_sidebar(cx))
+                    .child(main),
+            )
+            .child(self.render_status(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use csvlint_core::IssueKind;
+    use csvlint_core::validator::FileBom;
+
+    /// Schlägt fehl, wenn sich die Texte im Core ändern und die Ersetzung
+    /// nicht mehr greift.
+    #[test]
+    fn gui_wording_removes_cli_options() {
+        let kinds = [
+            IssueKind::FieldCount {
+                expected: 2,
+                found: 3,
+            },
+            IssueKind::LineEndings {
+                crlf: 1,
+                cr: 0,
+                total: 1,
+            },
+            IssueKind::FileBom(FileBom {
+                bom: "UTF-8",
+                read_as: None,
+            }),
+            IssueKind::FileBom(FileBom {
+                bom: "UTF-16LE",
+                read_as: Some("UTF-8"),
+            }),
+        ];
+        for kind in kinds {
+            let text = gui_wording(&kind.to_string());
+            assert!(!text.contains("--"), "{text}");
+        }
+    }
+}

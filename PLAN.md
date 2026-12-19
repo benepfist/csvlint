@@ -41,7 +41,8 @@ crates/
     src/
       lib.rs               öffentliche Schnittstelle (Re-Exporte)
       check.rs             kompletter Prüflauf: Options → run() → Outcome;
-                           Befunde per Callback, Fortschritt/Abbruch über Control
+                           Befunde per Callback, Fortschritt/Abbruch über Control;
+                           inspect(): Kodierung, Trennzeichen, Spalten vorab
       encoding.rs          Kodierung erkennen und parsen, BOM, strikt dekodieren, kodieren (inkl. UTF-16)
       delimiter.rs         Trennzeichen erkennen und parsen
       parse.rs             Zerlegung eines Datensatzes in Felder (RFC 4180) mit Quote-Fehlern
@@ -55,7 +56,12 @@ crates/
     src/main.rs            Argumente → csvlint_core::run → Bericht → Exit-Code
     src/cli.rs             clap-Definition, Einbindestrich-Optionen, Cli → Options
     tests/cli.rs           End-to-End-Tests des Binaries
-  csvlint-gui/              (geplant) Oberfläche mit gpui, nutzt nur csvlint-core
+  csvlint-gui/              grafische Oberfläche mit gpui (Binary `csvlint-gui`)
+    src/main.rs            Fenster öffnen, optional Datei aus der Befehlszeile
+    src/view.rs            Hauptansicht: Zustand, Abläufe, Darstellung
+    src/job.rs             Prüfläufe in eigenem Thread, Befunde/Ergebnis per poll()
+    src/settings.rs        Auswahlen der Oberfläche → Options (testbar ohne gpui)
+    src/theme.rs           Farben und Bedienelemente aus gpui-Grundelementen
 ```
 
 ### Schnittstelle für Anwendungen (`csvlint-core`)
@@ -84,9 +90,25 @@ println!("{} fehlerhaft", outcome.summary.invalid);
   gehört allein zur CLI. Texte (Meldungen, Typnamen) sind deutsch und kommen
   aus dem Core, damit CLI und GUI gleich formulieren.
 
-**Für die GUI (gpui) vorgesehen:** `run` blockiert und gehört in einen
-Hintergrund-Task; Befunde werden über einen Kanal an die Ansicht geschickt, die
-per Timer `control.progress()` abfragt. Der Abbrechen-Knopf ruft `cancel()`.
+### GUI (`csvlint-gui`)
+
+- **Abläufe:** Datei öffnen → `inspect` (Spalten für die Auswahl) → `run`. Jede
+  Änderung einer Einstellung bricht den laufenden Job ab und startet neu.
+  „Bereinigte Datei speichern“ ist ein Lauf mit `out`, „Bericht speichern“ ein
+  Lauf mit dem `Reporter` der CLI – beide liefern dasselbe wie die CLI.
+- **Hintergrund:** `run` blockiert und läuft daher in einem eigenen Thread
+  (`job.rs`). Befunde landen in einem gemeinsamen Puffer; die Ansicht holt sie
+  alle 50 ms ab und liest dabei `control.progress()`. „Abbrechen“ ruft `cancel()`.
+- **Befundliste:** virtualisiert (`uniform_list`), damit auch Hunderttausende
+  Befunde flüssig bleiben; Filter je Schwere arbeiten auf einer Indexliste.
+- **Keine Texteingaben:** Alle Einstellungen sind Auswahlen (Trennzeichen und
+  Kodierungen aus festen Listen, Spalten aus der Vorschau). Das spart ein
+  Eingabefeld, das gpui nicht mitbringt.
+- **Keine Widget-Bibliothek:** Schaltflächen, Umschaltgruppen und Kontrollkästchen
+  sind aus gpui-Grundelementen gebaut (`theme.rs`); Abhängigkeiten nur `gpui`,
+  `gpui_platform` und `csvlint-core`.
+- Meldungen kommen aus dem Core; CLI-Begriffe wie `--text-column` ersetzt die
+  GUI durch ihre eigenen (`gui_wording`, mit Test).
 
 - **Eigener Parser statt `csv`-Crate:** nötig, um die Originalbytes jeder Zeile
   zu behalten, Quote-Fehler zu erkennen und die Feldpositionen für die
@@ -208,7 +230,8 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
 ## Build
 
 ```
-cargo build --release                                       # Windows: target/release/csvlint.exe
+cargo build --release -p csvlint-cli                        # Windows: target/release/csvlint.exe
+cargo build --release -p csvlint-gui                        # GUI:     target/release/csvlint-gui(.exe)
 rustup target add x86_64-unknown-linux-musl                 # einmalig
 cargo build --release -p csvlint-cli --target x86_64-unknown-linux-musl    # Linux: target/x86_64-unknown-linux-musl/release/csvlint
 ```
@@ -218,6 +241,11 @@ von Rust mitgelieferten Linker `rust-lld` (`.cargo/config.toml`). Das Binary
 hat keine Abhängigkeiten und läuft auf jeder x86_64-Linux-Distribution.
 Release-Profil (`Cargo.toml`): LTO, `codegen-units = 1`, `panic = "abort"`,
 `strip = true`.
+
+Die GUI wird unter Linux nicht gegen musl gebaut: gpui lädt X11, Wayland und
+Vulkan zur Laufzeit nach, das geht nur mit glibc. Das Binary hängt sonst nur von
+der C-Bibliothek ab. Unter Windows hat die Release-GUI kein Konsolenfenster
+(`windows_subsystem = "windows"`).
 
 ## CI (GitHub Actions)
 
@@ -261,8 +289,11 @@ git push origin main v0.2.0
    CI und Release-Workflow (GitHub Actions)
 6. **Modularisierung** ✅ – Cargo-Workspace mit `csvlint-core` (Bibliothek mit
    `run`, Fortschritt, Abbruch) und `csvlint-cli`
-7. **GUI mit gpui** – Crate `csvlint-gui`: Datei wählen, Optionen, Befundliste
-   mit Filter nach Schwere, Fortschritt, Abbrechen, bereinigte Datei speichern
+7. **GUI mit gpui** ✅ – Crate `csvlint-gui`: Datei öffnen (auch Drag & Drop),
+   Einstellungen, Spalten mit Freitext/Typ, Befundliste mit Filter und Details,
+   Fortschritt, Abbrechen, bereinigte Datei und Bericht speichern
+8. **GUI-Ausbau (optional)** – Tastaturkürzel, freie Eingabe von Trennzeichen,
+   Einstellungen merken, zuletzt geöffnete Dateien, Vorschau der Datei
 
 ## Getroffene Entscheidungen
 - Leere Zeilen werden übersprungen und nur als Hinweis im Bericht aufgeführt.
@@ -298,3 +329,10 @@ git push origin main v0.2.0
   und wird nicht gemeldet.
 - UTF-16-Ausgabe ohne BOM: Programme ohne Erkennung (z.B. Excel) lesen sie evtl.
   nicht richtig; csvlint selbst erkennt UTF-16 auch ohne BOM.
+- GUI: Trennzeichen und Kodierungen nur aus den angebotenen Listen; seltene
+  Trennzeichen oder Kodierungen gehen nur über die CLI. `--max-record-lines`
+  ist nicht einstellbar (Standard 100).
+- GUI: Alle Befunde werden im Speicher gehalten; bei Dateien mit Millionen
+  fehlerhafter Zeilen wächst der Speicherbedarf entsprechend.
+- GUI: Das Release-Profil verwendet `panic = "abort"`; ein Programmfehler im
+  Prüf-Thread beendet daher die ganze Oberfläche statt nur den Lauf.

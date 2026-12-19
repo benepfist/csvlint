@@ -14,16 +14,28 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.name }} (${{ matrix.target }})
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          # CLI für Linux: statisch gegen musl, läuft auf jeder Distribution
+          - name: csvlint
+            target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            bin: csvlint
-          - target: x86_64-pc-windows-msvc
+            packages: -p csvlint-cli
+            bins: csvlint
+          # GUI für Linux: glibc, da gpui X11/Wayland/Vulkan zur Laufzeit lädt
+          - name: csvlint-gui
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            packages: -p csvlint-gui
+            bins: csvlint-gui
+          # Windows: CLI und GUI in einem Archiv
+          - name: csvlint
+            target: x86_64-pc-windows-msvc
             os: windows-latest
-            bin: csvlint.exe
+            packages: -p csvlint-cli -p csvlint-gui
+            bins: csvlint.exe csvlint-gui.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -44,17 +56,26 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Release-Build
-        run: cargo build --release --locked -p csvlint-cli --target ${{ matrix.target }}
+        shell: bash
+        env:
+          PACKAGES: ${{ matrix.packages }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          # shellcheck disable=SC2086 # mehrere -p-Argumente
+          cargo build --release --locked $PACKAGES --target "$TARGET"
 
       - name: Paket erstellen
         shell: bash
         env:
+          NAME: ${{ matrix.name }}
           TARGET: ${{ matrix.target }}
-          BIN: ${{ matrix.bin }}
+          BINS: ${{ matrix.bins }}
         run: |
-          name="csvlint-${GITHUB_REF_NAME}-${TARGET}"
+          name="${NAME}-${GITHUB_REF_NAME}-${TARGET}"
           mkdir -p "dist/$name"
-          cp "target/${TARGET}/release/${BIN}" "dist/$name/"
+          for bin in $BINS; do
+            cp "target/${TARGET}/release/${bin}" "dist/$name/"
+          done
           cp README.md PLAN.md "dist/$name/"
           cd dist
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -69,7 +90,7 @@ jobs:
 
       - uses: actions/upload-artifact@v5
         with:
-          name: csvlint-${{ matrix.target }}
+          name: ${{ matrix.name }}-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
