@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format und Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatierung prüfen
+        run: cargo fmt --all --check
+      - name: Clippy (Warnungen sind Fehler)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --locked
+
+  build-linux-musl:
+    name: Build Linux (musl, statisch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Release-Build
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Binary ausführen
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/csvlint
+          file "$bin"
+          "$bin" --version
+          # Beispieldatei enthält absichtlich Fehler → Exit-Code 1 erwartet
+          set +e
+          "$bin" examples/beispiel.csv > /dev/null
+          code=$?
+          set -e
+          test "$code" -eq 1

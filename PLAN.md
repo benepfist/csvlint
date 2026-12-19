@@ -180,6 +180,22 @@ hat keine Abhängigkeiten und läuft auf jeder x86_64-Linux-Distribution.
 Release-Profil (`Cargo.toml`): LTO, `codegen-units = 1`, `panic = "abort"`,
 `strip = true`.
 
+## CI (GitHub Actions)
+
+- `.github/workflows/ci.yml` – bei Push auf `main` und Pull Requests:
+  `cargo fmt --check`, `clippy -D warnings`, Tests unter Linux und Windows,
+  statischer Linux-Build (musl) inkl. Probelauf mit `examples/beispiel.csv`.
+- `.github/workflows/release.yml` – beim Push eines Tags `v*`: prüft, dass der
+  Tag zur Version in `Cargo.toml` passt, testet, baut Linux (musl) und Windows,
+  packt `.tar.gz` / `.zip` mit SHA-256-Prüfsumme und legt ein GitHub-Release an.
+
+```
+# neue Version veröffentlichen
+# 1. version in Cargo.toml erhöhen und committen
+git tag -a v0.2.0 -m "csvlint 0.2.0"
+git push origin main v0.2.0
+```
+
 ## Phasen
 
 1. **Grundgerüst** ✅
@@ -202,8 +218,8 @@ Release-Profil (`Cargo.toml`): LTO, `codegen-units = 1`, `panic = "abort"`,
      Reparatur als einzige typkonsistent ist
    - weitere Typen: Wahrheitswert, Betrag mit Währung/Prozent
    - doppelte/leere Spaltennamen in der Kopfzeile
-5. **Qualität & Auslieferung** (Release-Builds Windows/Linux ✅, v0.1.0)
-   - CI (GitHub Actions: fmt, clippy, test, Release-Builds)
+5. **Qualität & Auslieferung** ✅ – Release-Builds Windows/Linux, v0.1.0,
+   CI und Release-Workflow (GitHub Actions)
 
 ## Getroffene Entscheidungen
 - Leere Zeilen werden übersprungen und nur als Hinweis im Bericht aufgeführt.
