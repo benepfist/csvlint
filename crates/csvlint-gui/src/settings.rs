@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use csvlint_core::encoding::{Encoding, parse_encoding};
-use csvlint_core::{ColumnType, ColumnTypeSpec, Fixes, Options};
+use csvlint_core::{ColumnType, ColumnTypeSpec, Fixes, ManualEdit, Options};
 
 /// Auswahl mit fester Liste von Werten, für Umschaltgruppen in der Oberfläche.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -156,6 +156,8 @@ pub struct Settings {
     pub column_types: Vec<Option<ColumnType>>,
     /// Eingeschaltete automatische Korrekturen.
     pub fixes: Fixes,
+    /// Manuell korrigierte Zeilen der geöffneten Datei.
+    pub manual_edits: Vec<ManualEdit>,
 }
 
 impl Default for Settings {
@@ -169,6 +171,7 @@ impl Default for Settings {
             text_column: None,
             column_types: Vec::new(),
             fixes: Fixes::default(),
+            manual_edits: Vec::new(),
         }
     }
 }
@@ -184,6 +187,7 @@ impl Settings {
         opts.type_check = self.type_check;
         opts.out_encoding = self.out_encoding.value();
         opts.fixes = self.fixes;
+        opts.manual_edits = self.manual_edits.clone();
         opts.text_column = self.text_column.map(|i| (i + 1).to_string());
         opts.column_types = self
             .column_types

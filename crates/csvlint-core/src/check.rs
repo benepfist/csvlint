@@ -11,6 +11,7 @@
 //! [`Control::cancel`] aufrufen.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
@@ -23,10 +24,10 @@ use encoding_rs::{Encoding, UTF_8};
 use encoding_rs_io::DecodeReaderBytesBuilder;
 
 use crate::delimiter;
-use crate::encoding::{self, Detected, decode_lossy};
-use crate::fix::Fixes;
+use crate::encoding::{self, Detected, decode_lossy, encode};
+use crate::fix::{Fixes, ManualEdit};
 use crate::output::OutWriter;
-use crate::records::{self, Item, RecordReader};
+use crate::records::{self, Item, RecordReader, Replacement};
 use crate::types::{self, ColumnTypeSpec};
 use crate::validator::{self, FileBom, Issue, Summary};
 
@@ -62,6 +63,8 @@ pub struct Options {
     pub fixes: Fixes,
     /// Maximale Anzahl physischer Zeilen eines Datensatzes.
     pub max_record_lines: usize,
+    /// Manuelle Korrekturen: ersetzen Datensätze beim Lesen (GUI).
+    pub manual_edits: Vec<ManualEdit>,
 }
 
 impl Options {
@@ -79,6 +82,7 @@ impl Options {
             column_types: Vec::new(),
             fixes: Fixes::default(),
             max_record_lines: DEFAULT_MAX_RECORD_LINES,
+            manual_edits: Vec::new(),
         }
     }
 }
@@ -469,12 +473,42 @@ impl Input {
         opts: &Options,
         control: &'a Control,
     ) -> Result<RecordReader<Box<dyn BufRead + 'a>>> {
+        let replacements = self.replacements(&opts.manual_edits)?;
         let reader = open_input(&opts.input, self.detected, control)?;
         Ok(
             RecordReader::new(reader, self.delimiter, opts.max_record_lines)
                 .with_line_break(self.line_break)
-                .with_line_bom_stripping(self.working == UTF_8),
+                .with_line_bom_stripping(self.working == UTF_8)
+                .with_replacements(replacements),
         )
+    }
+
+    /// Manuelle Korrekturen in der Kodierung des Readers.
+    fn replacements(&self, edits: &[ManualEdit]) -> Result<HashMap<u64, Replacement>> {
+        edits
+            .iter()
+            .map(|e| {
+                let segments = e
+                    .text
+                    .split('⏎')
+                    .map(|s| {
+                        encode(self.working, &s.replace('␍', "\r")).with_context(|| {
+                            format!(
+                                "Manuelle Korrektur in Zeile {}: Zeichen lassen sich nicht \
+                                 als {} darstellen",
+                                e.line,
+                                self.working.name()
+                            )
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                let rep = Replacement {
+                    lines: e.lines.max(1),
+                    segments,
+                };
+                Ok((e.line, rep))
+            })
+            .collect()
     }
 }
 
@@ -697,5 +731,111 @@ mod tests {
         assert_send::<Control>();
         assert_send::<Outcome>();
         assert_send::<Issue>();
+    }
+
+    /// Lauf mit manuellen Korrekturen: (Befunde als (Zeile, Art, Inhalt), Ausgabe).
+    fn run_edited(
+        name: &str,
+        data: &[u8],
+        edits: Vec<ManualEdit>,
+    ) -> Result<(Vec<Found>, Vec<u8>)> {
+        let dir = tmp(name);
+        let input = dir.join("in.csv");
+        fs::write(&input, data).unwrap();
+        let mut opts = Options::new(&input);
+        opts.out = Some(dir.join("out.csv"));
+        opts.manual_edits = edits;
+        let mut issues = Vec::new();
+        run(&opts, &Control::new(), |i| {
+            issues.push((i.line, format!("{:?}", i.kind), i.content.clone()));
+            Ok(())
+        })?;
+        let out = fs::read(dir.join("out.csv")).unwrap();
+        Ok((issues, out))
+    }
+    /// Befund als (Zeile, Art, Inhalt).
+    type Found = (u64, String, String);
+
+    #[test]
+    fn manual_edits_replace_records() {
+        // einfache Zeile; Zeilennummern danach bleiben die der Datei
+        let (issues, out) = run_edited(
+            "manual1",
+            b"a;b\r\n1;2;3\r\n4;5\r\n6;7;8\r\n",
+            vec![ManualEdit::new(2, "1;2;3", "1;2")],
+        )
+        .unwrap();
+        assert_eq!(out, b"a;b\n1;2\n4;5\n");
+        assert_eq!(issues[0], (2, "ManualEdit".into(), "1;2".into()));
+        assert_eq!(issues[1].0, 4);
+
+        // mehrzeiliger Datensatz: alle seine Zeilen werden ersetzt
+        let content = "1;\"x⏎y\"";
+        let edit = ManualEdit::new(2, content, "1;\"x y\"");
+        assert_eq!(edit.lines, 2);
+        let (issues, out) = run_edited("manual2", b"a;b\n1;\"x\ny\"\n3;4;5\n", vec![edit]).unwrap();
+        assert_eq!(out, b"a;b\n1;\"x y\"\n");
+        assert_eq!(issues[1].0, 4);
+
+        // neuer Zeilenumbruch im maskierten Feld
+        let (_, out) = run_edited(
+            "manual3",
+            b"a;b\n1;x\n",
+            vec![ManualEdit::new(2, "1;x", "1;\"x⏎z\"")],
+        )
+        .unwrap();
+        assert_eq!(out, b"a;b\n1;\"x\nz\"\n");
+
+        // leerer Inhalt entfernt die Zeile
+        let (issues, out) = run_edited(
+            "manual4",
+            b"a;b\n1;2;3\n4;5\n",
+            vec![ManualEdit::new(2, "1;2;3", "")],
+        )
+        .unwrap();
+        assert_eq!(out, b"a;b\n4;5\n");
+        assert!(issues.iter().any(|i| i.1 == "EmptyLine"));
+    }
+
+    #[test]
+    fn manual_edit_closes_quote_and_reads_following_lines() {
+        let (issues, out) = run_edited(
+            "manual5",
+            b"a;b\n1;\"x\n2;3\n",
+            vec![ManualEdit::new(2, "1;\"x", "1;\"x\"")],
+        )
+        .unwrap();
+        assert_eq!(out, b"a;b\n1;\"x\"\n2;3\n");
+        assert_eq!(issues.len(), 1);
+    }
+
+    #[test]
+    fn manual_edit_must_fit_the_encoding() {
+        let err = run_edited(
+            "manual6",
+            b"a;b\nM\xfcller;2\n",
+            vec![ManualEdit::new(2, "Müller;2", "Łukasz;2")],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Zeile 2"), "{err:#}");
+
+        let (_, out) = run_edited(
+            "manual7",
+            b"a;b\nM\xfcller;2;3\n",
+            vec![ManualEdit::new(2, "Müller;2;3", "Müller;2")],
+        )
+        .unwrap();
+        assert_eq!(out, b"a;b\nM\xfcller;2\n");
+    }
+
+    #[test]
+    fn inspect_uses_edited_header() {
+        let dir = tmp("manual-header");
+        let input = dir.join("in.csv");
+        fs::write(&input, "a;;c\n1;2;3\n").unwrap();
+        let mut opts = Options::new(&input);
+        opts.manual_edits = vec![ManualEdit::new(1, "a;;c", "a;b;c")];
+        let info = inspect(&opts, &Control::new()).unwrap();
+        assert_eq!(info.columns, ["a", "b", "c"]);
     }
 }

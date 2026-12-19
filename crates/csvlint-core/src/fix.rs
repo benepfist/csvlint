@@ -362,6 +362,48 @@ pub fn fill_fields(raw: &[u8], parsed: &Parsed, delimiter: u8, expected: usize) 
     Some(fixed)
 }
 
+/// Manuelle Korrektur eines Datensatzes, z.B. aus der GUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualEdit {
+    /// Startzeile des Datensatzes in der Datei.
+    pub line: u64,
+    /// Anzahl physischer Zeilen des Originals, die ersetzt werden.
+    pub lines: usize,
+    /// Neuer Inhalt in der Form von [`crate::Issue::content`]: `⏎` steht für
+    /// einen Zeilenumbruch, `␍` für ein einzelnes CR. Leer = Zeile entfernen.
+    pub text: String,
+}
+
+impl ManualEdit {
+    /// Korrektur für einen Datensatz, der als `content` angezeigt wurde.
+    pub fn new(line: u64, content: &str, text: impl Into<String>) -> Self {
+        Self {
+            line,
+            lines: content.matches('⏎').count() + 1,
+            text: text.into(),
+        }
+    }
+
+    /// Zeichen im neuen Inhalt, die sich in der Kodierung der Datei (Name wie
+    /// in [`crate::FileInfo::encoding`]) nicht darstellen lassen. UTF-16 wird
+    /// als UTF-8 gelesen und kann alles darstellen.
+    pub fn unencodable(&self, encoding: &str) -> Vec<char> {
+        let Some(enc) = Encoding::for_label(encoding.as_bytes()) else {
+            return Vec::new();
+        };
+        if !enc.is_ascii_compatible() {
+            return Vec::new();
+        }
+        let mut chars = Vec::new();
+        for c in self.text.chars().filter(|c| !matches!(c, '⏎' | '␍')) {
+            if !chars.contains(&c) && encode(enc, c.encode_utf8(&mut [0; 4])).is_none() {
+                chars.push(c);
+            }
+        }
+        chars
+    }
+}
+
 /// Entfernt leere Felder (auch `""`) am Zeilenende, solange die Zeile mehr
 /// als `expected` Felder hat. Bleiben danach noch zu viele Felder, kann die
 /// Freitext-Reparatur den Rest übernehmen. `None`, wenn das letzte Feld einen
@@ -759,5 +801,14 @@ mod tests {
         assert_eq!(fill("1", 2).as_deref(), Some("1;"));
         assert_eq!(fill("1;a;b\n", 3), None);
         assert_eq!(fill("1;a;b;c\n", 3), None);
+    }
+
+    #[test]
+    fn manual_edit_lines_and_encoding() {
+        assert_eq!(ManualEdit::new(3, "a;\"x⏎y⏎z\"", "").lines, 3);
+        let edit = ManualEdit::new(2, "x", "Łódź;Müller;€⏎␍");
+        assert_eq!(edit.unencodable("windows-1252"), ['Ł', 'ź']);
+        assert!(edit.unencodable("UTF-8").is_empty());
+        assert!(edit.unencodable("UTF-16LE").is_empty());
     }
 }

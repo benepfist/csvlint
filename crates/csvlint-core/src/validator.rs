@@ -135,6 +135,8 @@ pub enum IssueKind {
     UnclosedQuoteRepaired { how: QuoteRepair },
     /// Fehlende Felder am Zeilenende leer ergänzt (`--fix fill`).
     FieldsFilled { added: usize },
+    /// Datensatz wurde manuell korrigiert (GUI); gezeigt wird der neue Inhalt.
+    ManualEdit,
 }
 
 impl IssueKind {
@@ -147,7 +149,8 @@ impl IssueKind {
             | IssueKind::StrayBom
             | IssueKind::FinalLineBreak { .. }
             | IssueKind::ColumnName { .. }
-            | IssueKind::LoneCr { .. } => Severity::Info,
+            | IssueKind::LoneCr { .. }
+            | IssueKind::ManualEdit => Severity::Info,
             // korrigierte Datensätze: Zeile bleibt, Exit-Code 1 wie bei --text-column
             IssueKind::Repaired { .. }
             | IssueKind::TrailingFieldsRemoved { .. }
@@ -268,6 +271,7 @@ impl fmt::Display for IssueKind {
                 "Datei beginnt mit Byte-Order-Mark für {bom}, wird aber als {encoding} \
                  gelesen (--encoding); BOM wird übersprungen"
             ),
+            IssueKind::ManualEdit => write!(f, "Zeile manuell korrigiert"),
             IssueKind::StrayBom => write!(
                 f,
                 "Byte-Order-Mark (U+FEFF) am Zeilenanfang entfernt \
@@ -474,6 +478,13 @@ pub fn validate<R: BufRead, W: Write>(
         if records.last_had_bom() {
             summary.stray_boms += 1;
             report(item.line(), IssueKind::StrayBom, b"")?;
+        }
+        if records.is_replaced(item.line()) {
+            let raw: &[u8] = match &item {
+                Item::Empty { .. } => b"",
+                Item::Record { raw, .. } | Item::Unclosed { raw, .. } => raw,
+            };
+            report(item.line(), IssueKind::ManualEdit, raw)?;
         }
         // Zeile mit nicht geschlossenem Anführungszeichen, per `--fix unclosed`
         // repariert: Originalzeile für den Bericht

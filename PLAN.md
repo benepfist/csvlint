@@ -110,9 +110,17 @@ println!("{} fehlerhaft", outcome.summary.invalid);
   Byte-Bereiche in `Issue::content` (`validator::issue_marks`); die GUI zeigt sie
   per `StyledText::with_highlights` in der Farbe der Schwere. Keine Markierung
   z.B. bei zu wenigen Feldern, Freitext-Reparatur und Hinweisen ohne Inhalt.
-- **Keine Texteingaben:** Alle Einstellungen sind Auswahlen (Trennzeichen und
-  Kodierungen aus festen Listen, Spalten aus der Vorschau). Das spart ein
-  Eingabefeld, das gpui nicht mitbringt.
+- **Einstellungen ohne Texteingabe:** Alle Einstellungen sind Auswahlen
+  (Trennzeichen und Kodierungen aus festen Listen, Spalten aus der Vorschau).
+- **Manuelle Korrektur:** `Options::manual_edits` (`fix::ManualEdit`: Startzeile,
+  Anzahl ersetzter physischer Zeilen, neuer Inhalt in der Form von
+  `Issue::content`). `RecordReader::with_replacements` setzt den Ersatz beim
+  Lesen ein – für alle Durchläufe (Erkennung, Typen, Prüfung, Ausgabe); danach
+  wird normal geprüft und `ManualEdit` als Hinweis gemeldet. Das Eingabefeld
+  (`input.rs`) folgt dem gpui-Beispiel `input.rs`, einzeilig mit waagrechtem
+  Scrollen; nach dem Übernehmen läuft die Erkennung neu (Kopfzeile kann sich
+  geändert haben). Grenze: Eine bearbeitete Zeile, die `--fix join` an einen
+  vorherigen Datensatz anhängt, wird nicht als manuell korrigiert gemeldet.
 - **Keine Widget-Bibliothek:** Schaltflächen, Umschaltgruppen und Kontrollkästchen
   sind aus gpui-Grundelementen gebaut (`theme.rs`); Abhängigkeiten nur `gpui`,
   `gpui_platform` und `csvlint-core`.

@@ -1,6 +1,6 @@
 //! Liest physische Zeilen und setzt sie zu Datensätzen zusammen.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead};
 
 use crate::encoding::UTF8_BOM;
@@ -30,6 +30,15 @@ impl Item {
             Item::Empty { line } | Item::Record { line, .. } | Item::Unclosed { line, .. } => *line,
         }
     }
+}
+
+/// Ersatz für physische Zeilen (manuelle Korrektur): `lines` Zeilen ab der
+/// Startzeile werden durch `segments` ersetzt. Die Segmente sind die Zeilen
+/// des neuen Inhalts ohne Zeilenende, bereits in der Kodierung des Readers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    pub lines: usize,
+    pub segments: Vec<Vec<u8>>,
 }
 
 /// Zeichen, an dem physische Zeilen getrennt werden.
@@ -94,6 +103,8 @@ pub struct RecordReader<R> {
     eol: EolStats,
     strip_line_boms: bool,
     last_had_bom: bool,
+    replacements: HashMap<u64, Replacement>,
+    replaced: HashSet<u64>,
 }
 
 impl<R: BufRead> RecordReader<R> {
@@ -108,6 +119,8 @@ impl<R: BufRead> RecordReader<R> {
             eol: EolStats::default(),
             strip_line_boms: false,
             last_had_bom: false,
+            replacements: HashMap::new(),
+            replaced: HashSet::new(),
         }
     }
 
@@ -121,6 +134,18 @@ impl<R: BufRead> RecordReader<R> {
     /// Ob beim zuletzt gelieferten Element eine BOM am Zeilenanfang entfernt wurde.
     pub fn last_had_bom(&self) -> bool {
         self.last_had_bom
+    }
+
+    /// Zeilen beim Lesen ersetzen (manuelle Korrekturen), Schlüssel ist die
+    /// Startzeile.
+    pub fn with_replacements(mut self, replacements: HashMap<u64, Replacement>) -> Self {
+        self.replacements = replacements;
+        self
+    }
+
+    /// Ob ab dieser Zeile ein Ersatz eingesetzt wurde.
+    pub fn is_replaced(&self, line: u64) -> bool {
+        self.replaced.contains(&line)
     }
 
     /// Trennzeichen für physische Zeilen setzen (siehe [`detect_line_break`]).
@@ -138,6 +163,18 @@ impl<R: BufRead> RecordReader<R> {
         if let Some(l) = self.pushback.pop_front() {
             return Ok(Some(l));
         }
+        let Some(buf) = self.read_fresh()? else {
+            return Ok(None);
+        };
+        let line = self.line;
+        match self.replacements.remove(&line) {
+            Some(rep) => self.replace(line, buf, rep).map(Some),
+            None => Ok(Some((line, buf))),
+        }
+    }
+
+    /// Liest die nächste Zeile aus der Datei (ohne Zurückgelegtes).
+    fn read_fresh(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut buf = Vec::new();
         if self.inner.read_until(self.line_break, &mut buf)? == 0 {
             return Ok(None);
@@ -145,7 +182,45 @@ impl<R: BufRead> RecordReader<R> {
         self.line += 1;
         // nur frisch gelesene Zeilen zählen, nicht zurückgelegte
         self.eol.add(self.line, &buf);
-        Ok(Some((self.line, buf)))
+        Ok(Some(buf))
+    }
+
+    /// Ersetzt `rep.lines` Zeilen ab `first` (bereits gelesen) durch die
+    /// Segmente. Zeilenumbrüche im neuen Inhalt erhalten das Zeilenende der
+    /// ersten Originalzeile, die letzte Zeile das der letzten.
+    fn replace(
+        &mut self,
+        line: u64,
+        first: Vec<u8>,
+        rep: Replacement,
+    ) -> io::Result<(u64, Vec<u8>)> {
+        let inner_eol = first[strip_eol(&first).len()..].to_vec();
+        let mut last_eol = inner_eol.clone();
+        for _ in 1..rep.lines {
+            match self.read_fresh()? {
+                Some(l) => last_eol = l[strip_eol(&l).len()..].to_vec(),
+                None => break,
+            }
+        }
+        self.replaced.insert(line);
+        let count = rep.segments.len().max(1);
+        let mut lines: VecDeque<(u64, Vec<u8>)> = rep
+            .segments
+            .into_iter()
+            .chain(std::iter::once(Vec::new()))
+            .take(count)
+            .enumerate()
+            .map(|(i, mut seg)| {
+                seg.extend_from_slice(if i + 1 < count { &inner_eol } else { &last_eol });
+                // Folgezeilen tragen die Nummern der ersetzten Originalzeilen
+                (line + i.min(rep.lines.saturating_sub(1)) as u64, seg)
+            })
+            .collect();
+        let first = lines.pop_front().expect("mindestens eine Zeile");
+        for l in lines.into_iter().rev() {
+            self.pushback.push_front(l);
+        }
+        Ok(first)
     }
 
     /// Nächste physische Zeile, z.B. um eine umgebrochene Zeile anzuhängen.

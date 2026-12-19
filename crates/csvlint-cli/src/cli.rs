@@ -111,6 +111,7 @@ impl Cli {
             column_types: self.column_type.clone(),
             fixes: combine(&self.fix),
             max_record_lines: self.max_record_lines,
+            manual_edits: Vec::new(),
         }
     }
 }

@@ -92,7 +92,17 @@ csvlint-gui daten.csv        # Datei direkt öffnen und prüfen
   Hinweise lassen sich einzeln ein- und ausblenden; ein Klick auf eine Zeile
   zeigt Meldung und Inhalt vollständig. Die betroffene Stelle im Inhalt (z.B.
   überzählige Felder, das falsch maskierte Feld, der Wert mit falschem Typ)
-  ist in Liste und Detailansicht farbig hervorgehoben.
+  ist in Liste und Detailansicht farbig hervorgehoben. Die Detailansicht zeigt
+  die Zeile wahlweise wie in der Datei oder als **Tabelle** (ein Feld je Zeile
+  mit Spaltenname; fehlende und überzählige Felder rot).
+- **Manuell korrigieren:** öffnet die Zeile in einem Editor. Während der
+  Eingabe zeigt er Feldanzahl, Anführungszeichen-Fehler und nicht darstellbare
+  Zeichen sowie die Felder als Tabelle. „Übernehmen“ (Enter) prüft neu; die
+  Korrektur gilt für Prüfung und bereinigte Datei, die Originaldatei bleibt
+  unverändert. `⏎` steht für einen Zeilenumbruch im Feld, ein leerer Inhalt
+  entfernt die Zeile. Korrekturen sind in der Seitenleiste aufgeführt und
+  lassen sich einzeln oder alle verwerfen; beim Öffnen einer anderen Datei
+  entfallen sie.
 - **Bereinigte Datei speichern…** schreibt dieselbe Datei wie `--out`,
   **Bericht speichern…** denselben Textbericht wie `--report`.
 - Große Dateien: Fortschrittsbalken und **Abbrechen**; eine abgebrochene

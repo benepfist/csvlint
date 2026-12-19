@@ -5,6 +5,7 @@
 // Im Release-Build unter Windows kein Konsolenfenster öffnen
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod input;
 mod job;
 mod settings;
 mod theme;
@@ -21,6 +22,8 @@ fn main() {
     let initial: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
 
     application().run(move |cx: &mut App| {
+        input::bind_keys(cx);
+        view::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

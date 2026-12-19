@@ -11,13 +11,16 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use csvlint_core::parse::parse;
 use csvlint_core::report::{describe_eol, display_delimiter};
-use csvlint_core::{FileInfo, Fix, Issue, Outcome, Phase, Severity};
+use csvlint_core::{FileInfo, Fix, Issue, ManualEdit, Outcome, Phase, Severity};
 use gpui::{
-    AnyElement, Context, ExternalPaths, FontWeight, PathPromptOptions, SharedString, StyledText,
-    UniformListScrollHandle, Window, div, prelude::*, px, relative, rgb, uniform_list,
+    AnyElement, App, Context, Div, Entity, ExternalPaths, Focusable, FontWeight, KeyBinding,
+    PathPromptOptions, SharedString, StyledText, Subscription, UniformListScrollHandle, Window,
+    actions, deferred, div, prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 
+use crate::input::LineInput;
 use crate::job::{Done, Job, Kind};
 use crate::settings::{
     Choice, DelimiterChoice, EncodingChoice, OutEncodingChoice, Settings, next_column_type,
@@ -35,6 +38,22 @@ const MIN_LIST_HEIGHT: f32 = 140.;
 
 /// Höchsthöhe des Detailbereichs; längerer Inhalt wird darin gescrollt.
 const MAX_DETAIL_HEIGHT: f32 = 220.;
+
+/// Höchsthöhe der Feldvorschau im Editor.
+const MAX_PREVIEW_HEIGHT: f32 = 260.;
+
+/// Tastenkontext des Editors für die manuelle Korrektur.
+const EDITOR_CONTEXT: &str = "LineEditor";
+
+actions!(csvlint, [ApplyEdit, CancelEdit]);
+
+/// Tastenbelegung des Editors; einmal beim Start der Anwendung aufrufen.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", ApplyEdit, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("escape", CancelEdit, Some(EDITOR_CONTEXT)),
+    ]);
+}
 
 /// Schweregrade in Anzeigereihenfolge.
 const SEVERITIES: [Severity; 3] = [Severity::Error, Severity::Warning, Severity::Info];
@@ -97,6 +116,97 @@ fn content_text(issue: &Issue) -> StyledText {
     )
 }
 
+/// Felder einer Zeile als Tabelle (Nr., Spalte, Wert); markierte Stellen
+/// hervorgehoben, fehlende und überzählige Felder rot hinterlegt.
+fn fields_table(content: &str, marks: &[Range<usize>], severity: Severity, info: &FileInfo) -> Div {
+    let parsed = parse(content.as_bytes(), info.delimiter);
+    let columns = &info.columns;
+    let style = theme::mark_style(severity);
+    let rows = parsed.fields.len().max(columns.len());
+    div()
+        .flex()
+        .flex_col()
+        .text_sm()
+        .children((0..rows).map(|i| {
+            let value: AnyElement = match parsed.fields.get(i) {
+                Some(f) if f.start < f.end => {
+                    let highlights: Vec<_> = marks
+                        .iter()
+                        .filter_map(|m| {
+                            let (start, end) = (m.start.max(f.start), m.end.min(f.end));
+                            (start < end).then(|| (start - f.start..end - f.start, style))
+                        })
+                        .collect();
+                    StyledText::new(content[f.start..f.end].to_string())
+                        .with_highlights(highlights)
+                        .into_any_element()
+                }
+                Some(_) => div()
+                    .text_color(rgb(MUTED))
+                    .child("(leer)")
+                    .into_any_element(),
+                None => div()
+                    .text_color(rgb(ERROR))
+                    .child("(fehlt)")
+                    .into_any_element(),
+            };
+            let extra = !columns.is_empty() && i >= columns.len();
+            let missing = i >= parsed.fields.len();
+            let name = columns
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| "(überzählig)".into());
+            div()
+                .flex()
+                .gap_2()
+                .px_1()
+                .py(px(2.))
+                .border_b_1()
+                .border_color(rgb(HOVER))
+                .when(extra || missing, |r| r.bg(rgb(ERROR_BG)))
+                .child(
+                    div()
+                        .w(px(28.))
+                        .flex_none()
+                        .text_color(rgb(MUTED))
+                        .child((i + 1).to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(170.))
+                        .flex_none()
+                        .truncate()
+                        .text_color(rgb(if extra { ERROR } else { MUTED }))
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font())
+                        .child(value),
+                )
+        }))
+}
+
+/// Darstellung des Zeileninhalts im Detailbereich.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailView {
+    /// Zeile wie in der Datei
+    Raw,
+    /// ein Feld je Zeile mit Spaltenname
+    Table,
+}
+
+/// Offener Editor für die manuelle Korrektur einer Zeile.
+struct Editor {
+    line: u64,
+    /// Inhalt der Zeile beim Öffnen (Anzahl ersetzter Zeilen, Zurücksetzen).
+    original: String,
+    input: Entity<LineInput>,
+    _changes: Subscription,
+}
+
 /// Statuszeile unten im Fenster.
 enum Message {
     Success(String),
@@ -125,6 +235,8 @@ pub struct CsvLint {
     message: Option<Message>,
     list_scroll: UniformListScrollHandle,
     window_title: String,
+    detail_view: DetailView,
+    editor: Option<Editor>,
 }
 
 impl CsvLint {
@@ -146,6 +258,8 @@ impl CsvLint {
             message: None,
             list_scroll: UniformListScrollHandle::new(),
             window_title: String::new(),
+            detail_view: DetailView::Raw,
+            editor: None,
         }
     }
 
@@ -157,6 +271,8 @@ impl CsvLint {
         self.info = None;
         self.settings.text_column = None;
         self.settings.column_types.clear();
+        self.settings.manual_edits.clear();
+        self.editor = None;
         self.clear_results();
         self.message = None;
         self.inspect(cx);
@@ -357,6 +473,94 @@ impl CsvLint {
         );
     }
 
+    // ------------------------------------------------------ Manuelle Korrektur
+
+    /// Öffnet den Editor für die Zeile des Befunds `ix`.
+    fn open_editor(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(issue) = self.issues.get(ix) else {
+            return;
+        };
+        let line = issue.line;
+        let original = issue.content.clone();
+        let text = self
+            .settings
+            .manual_edits
+            .iter()
+            .find(|e| e.line == line)
+            .map_or_else(|| original.clone(), |e| e.text.clone());
+        let input = cx.new(|cx| LineInput::new(text, "(leer – die Zeile wird entfernt)", cx));
+        let changes = cx.observe(&input, |_, _, cx| cx.notify());
+        window.focus(&input.focus_handle(cx), cx);
+        self.editor = Some(Editor {
+            line,
+            original,
+            input,
+            _changes: changes,
+        });
+        cx.notify();
+    }
+
+    fn close_editor(&mut self, cx: &mut Context<Self>) {
+        self.editor = None;
+        cx.notify();
+    }
+
+    /// Korrektur mit dem Text des Editors; `None` ohne offenen Editor.
+    fn editor_edit(&self, cx: &App) -> Option<ManualEdit> {
+        let ed = self.editor.as_ref()?;
+        let text = ed.input.read(cx).text().to_string();
+        Some(
+            match self
+                .settings
+                .manual_edits
+                .iter()
+                .find(|e| e.line == ed.line)
+            {
+                // erneut bearbeitet: ersetzt dieselben Zeilen wie zuvor
+                Some(e) => ManualEdit { text, ..e.clone() },
+                None => ManualEdit::new(ed.line, &ed.original, text),
+            },
+        )
+    }
+
+    /// Übernimmt die Korrektur und prüft neu.
+    fn apply_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.editor_edit(cx) else {
+            return;
+        };
+        let encoding = self.info.as_ref().map_or("UTF-8", |i| i.encoding);
+        if !edit.unencodable(encoding).is_empty() {
+            return; // Hinweis steht im Editor
+        }
+        let ed = self.editor.take().expect("Editor offen");
+        let existing = self
+            .settings
+            .manual_edits
+            .iter()
+            .position(|e| e.line == edit.line);
+        match existing {
+            Some(i) => self.settings.manual_edits[i] = edit,
+            // unverändert: nichts zu tun
+            None if edit.text == ed.original => {
+                cx.notify();
+                return;
+            }
+            None => self.settings.manual_edits.push(edit),
+        }
+        self.settings.manual_edits.sort_by_key(|e| e.line);
+        // Die Kopfzeile kann sich geändert haben: Spalten neu lesen
+        self.inspect(cx);
+    }
+
+    /// Verwirft die Korrektur einer Zeile (`None` = alle) und prüft neu.
+    fn discard_edits(&mut self, line: Option<u64>, cx: &mut Context<Self>) {
+        self.editor = None;
+        self.settings
+            .manual_edits
+            .retain(|e| line.is_some_and(|l| l != e.line));
+        self.inspect(cx);
+    }
+
     // ------------------------------------------------------------- Darstellung
 
     fn busy(&self) -> bool {
@@ -501,6 +705,30 @@ impl CsvLint {
                             }))
                     })),
             )
+            .when(!s.manual_edits.is_empty(), |d| {
+                let lines: Vec<String> =
+                    s.manual_edits.iter().map(|e| e.line.to_string()).collect();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(theme::section_title("Manuelle Korrekturen"))
+                        .child(div().text_sm().child(format!(
+                            "{} {}: {}",
+                            lines.len(),
+                            if lines.len() == 1 { "Zeile" } else { "Zeilen" },
+                            lines.join(", ")
+                        )))
+                        .child(
+                            button("discard-edits", "Alle verwerfen", true)
+                                .text_xs()
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.discard_edits(None, cx)),
+                                ),
+                        ),
+                )
+            })
             .child(self.render_columns(cx))
             .child(self.choice_group(
                 "Kodierung der bereinigten Datei",
@@ -912,7 +1140,18 @@ impl CsvLint {
     fn render_detail(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ix = self.selected?;
         let issue = self.issues.get(ix)?;
-        let (fg, _) = severity_colors(issue.kind.severity());
+        let severity = issue.kind.severity();
+        let (fg, _) = severity_colors(severity);
+        let has_content = !issue.content.is_empty();
+        // Tabelle und Korrektur brauchen Trennzeichen und Spalten
+        let info = self.info.as_ref().filter(|_| has_content);
+        let table = info.is_some() && self.detail_view == DetailView::Table;
+        let edited = self
+            .settings
+            .manual_edits
+            .iter()
+            .any(|e| e.line == issue.line);
+
         let title = div()
             .flex()
             .flex_none()
@@ -925,8 +1164,43 @@ impl CsvLint {
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(fg))
-                    .child(format!("Zeile {} · {}", issue.line, issue.kind.severity())),
+                    .child(format!("Zeile {} · {}", issue.line, severity)),
             )
+            .when(info.is_some(), |t| {
+                t.child(
+                    segmented()
+                        .text_xs()
+                        .child(segment("detail-raw", "Zeile", !table).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.detail_view = DetailView::Raw;
+                                cx.notify();
+                            },
+                        )))
+                        .child(
+                            segment("detail-table", "Tabelle", table).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.detail_view = DetailView::Table;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+                .child(
+                    button(
+                        "fix-manual",
+                        if edited {
+                            "Korrektur bearbeiten…"
+                        } else {
+                            "Manuell korrigieren…"
+                        },
+                        true,
+                    )
+                    .text_xs()
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.open_editor(ix, window, cx)),
+                    ),
+                )
+            })
             .child(
                 button("close-detail", "Schließen", true)
                     .text_xs()
@@ -935,6 +1209,21 @@ impl CsvLint {
                         cx.notify();
                     })),
             );
+        let content: Option<AnyElement> = match info {
+            Some(info) if table => {
+                Some(fields_table(&issue.content, &issue.marks, severity, info).into_any_element())
+            }
+            _ if has_content => Some(
+                div()
+                    .p_2()
+                    .rounded(px(3.))
+                    .bg(rgb(BG))
+                    .font_family(mono_font())
+                    .child(content_text(issue))
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
         let body = div()
             // eigene ID je Befund: Scrollposition beginnt bei jedem Befund oben
             .id(("detail-body", ix))
@@ -947,16 +1236,7 @@ impl CsvLint {
             .pb_3()
             .overflow_y_scroll()
             .child(gui_wording(&issue.kind.to_string()))
-            .when(!issue.content.is_empty(), |d| {
-                d.child(
-                    div()
-                        .p_2()
-                        .rounded(px(3.))
-                        .bg(rgb(BG))
-                        .font_family(mono_font())
-                        .child(content_text(issue)),
-                )
-            });
+            .children(content);
         Some(
             div()
                 .flex()
@@ -975,6 +1255,165 @@ impl CsvLint {
                 .child(title)
                 .child(body),
         )
+    }
+
+    /// Editor für die manuelle Korrektur, über dem Fenster.
+    fn render_editor(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let ed = self.editor.as_ref()?;
+        let info = self.info.as_ref()?;
+        let edit = self.editor_edit(cx)?;
+        let text = edit.text.as_str();
+        let existing = self.settings.manual_edits.iter().any(|e| e.line == ed.line);
+
+        // Prüfung des neuen Inhalts, während getippt wird
+        let mut notes: Vec<(u32, String)> = Vec::new();
+        let unencodable = edit.unencodable(info.encoding);
+        if text.is_empty() {
+            notes.push((MUTED, "Leerer Inhalt: Die Zeile wird entfernt.".into()));
+        } else {
+            let parsed = parse(text.as_bytes(), info.delimiter);
+            let found = parsed.fields.len();
+            let expected = info.columns.len();
+            if !parsed.complete {
+                notes.push((ERROR, "Anführungszeichen wird nicht geschlossen".into()));
+            } else if expected > 0 && found != expected {
+                notes.push((ERROR, format!("{found} Felder, erwartet {expected}")));
+            } else {
+                notes.push((OK, format!("{found} Felder")));
+            }
+            for &field in &parsed.quote_errors {
+                notes.push((
+                    ERROR,
+                    format!(
+                        "Anführungszeichen in Feld {} nicht korrekt maskiert",
+                        field + 1
+                    ),
+                ));
+            }
+        }
+        if !unencodable.is_empty() {
+            let chars: String = unencodable.iter().collect();
+            notes.push((
+                ERROR,
+                format!("Zeichen in {} nicht darstellbar: {chars}", info.encoding),
+            ));
+        }
+        if text.contains('\u{FFFD}') {
+            notes.push((
+                WARNING,
+                "Enthält � (ungültige Zeichen aus der Datei) – bitte durch das richtige Zeichen ersetzen"
+                    .into(),
+            ));
+        }
+        let can_apply = unencodable.is_empty();
+
+        let dialog = div()
+            .id("editor")
+            .key_context(EDITOR_CONTEXT)
+            .on_action(cx.listener(|this, _: &ApplyEdit, _, cx| this.apply_editor(cx)))
+            .on_action(cx.listener(|this, _: &CancelEdit, _, cx| this.close_editor(cx)))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w(relative(0.85))
+            .max_w(px(1100.))
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .text_sm()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Zeile {} manuell korrigieren", ed.line)),
+            )
+            .child(div().text_color(rgb(MUTED)).child(
+                "⏎ steht für einen Zeilenumbruch im Feld. Enter übernimmt, Esc bricht ab. \
+                 Die Korrektur gilt für die Prüfung und die bereinigte Datei; die \
+                 Originaldatei bleibt unverändert.",
+            ))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(rgb(ACCENT))
+                    .bg(rgb(PANEL))
+                    .font_family(mono_font())
+                    .overflow_hidden()
+                    .child(ed.input.clone()),
+            )
+            .children(
+                notes
+                    .into_iter()
+                    .map(|(color, note)| div().text_color(rgb(color)).child(note)),
+            )
+            .child(
+                div()
+                    .id("editor-preview")
+                    .max_h(px(MAX_PREVIEW_HEIGHT))
+                    .overflow_y_scroll()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .when(!text.is_empty(), |d| {
+                        d.child(fields_table(text, &[], Severity::Error, info))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        button("editor-reset", "Ausgangstext", true).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(ed) = &this.editor {
+                                    let original = ed.original.clone();
+                                    ed.input.update(cx, |i, cx| i.set_text(original, cx));
+                                }
+                            },
+                        )),
+                    )
+                    .when(existing, |d| {
+                        let line = ed.line;
+                        d.child(
+                            button("editor-discard", "Korrektur verwerfen", true).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.discard_edits(Some(line), cx)
+                                }),
+                            ),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        button("editor-cancel", "Abbrechen", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_editor(cx))),
+                    )
+                    .child(
+                        primary_button("editor-apply", "Übernehmen und neu prüfen", can_apply)
+                            .when(can_apply, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| this.apply_editor(cx)))
+                            }),
+                    ),
+            );
+
+        Some(deferred(
+            div()
+                .id("editor-overlay")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x1f232850))
+                .occlude()
+                .child(dialog),
+        ))
     }
 
     fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1116,6 +1555,7 @@ impl Render for CsvLint {
                     .child(main),
             )
             .child(self.render_status(cx))
+            .children(self.render_editor(cx))
     }
 }
 
