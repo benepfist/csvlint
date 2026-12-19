@@ -1,0 +1,2 @@
+# CSV-Dateien byte-genau speichern (Zeilenenden, Kodierung sind Testgegenstand)
+*.csv -text

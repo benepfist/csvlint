@@ -1,0 +1,763 @@
+//! Prüfung der Datensätze und Reparatur nicht maskierter Trennzeichen.
+
+use std::fmt;
+use std::io::{BufRead, Write};
+
+use anyhow::{Context, Result, bail};
+use encoding_rs::Encoding;
+
+use crate::encoding::{decode_lossy, decode_strict};
+use crate::output::OutWriter;
+use crate::parse::{Parsed, parse, strip_eol};
+use crate::records::{Item, RecordReader};
+use crate::types::{ColumnType, field_value};
+
+/// Einstellungen für einen Validierungslauf.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub delimiter: u8,
+    pub has_header: bool,
+    /// Kodierung der Bytes, die der Reader liefert.
+    pub encoding: &'static Encoding,
+    /// Freitext-Spalte: Name aus der Kopfzeile oder Nummer ab 1.
+    pub text_column: Option<String>,
+    /// Spaltentypen (aus `types::infer`). Leer = keine Typprüfung.
+    pub types: Vec<ColumnType>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Severity::Info => "Hinweis",
+            Severity::Warning => "Warnung",
+            Severity::Error => "Fehler",
+        })
+    }
+}
+
+/// Art eines Befunds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueKind {
+    /// Leere Zeile, wird übersprungen.
+    EmptyLine,
+    /// Anzahl der Felder weicht von der Kopfzeile bzw. ersten Zeile ab.
+    FieldCount { expected: usize, found: usize },
+    /// Zeile ist in der Eingabekodierung ungültig.
+    InvalidEncoding { encoding: &'static str },
+    /// `"` innerhalb eines maskierten Felds nicht verdoppelt.
+    MalformedQuote { field: usize },
+    /// Maskiertes Feld wird nicht geschlossen.
+    UnclosedQuote,
+    /// Überzählige Felder wurden in die Freitext-Spalte zusammengeführt.
+    Repaired { column: String, merged: usize },
+    /// Zu viele Felder; die Reparatur ergäbe einen Wert, der nicht zum Spaltentyp passt.
+    RepairRejected {
+        expected: usize,
+        found: usize,
+        text_column: String,
+        column: String,
+        value: String,
+        ty: ColumnType,
+    },
+    /// Wert passt nicht zum erkannten Spaltentyp.
+    TypeMismatch {
+        column: String,
+        value: String,
+        ty: ColumnType,
+    },
+    /// Zeile lässt sich nicht in die Ausgabekodierung umwandeln.
+    Unencodable { encoding: &'static str },
+}
+
+impl IssueKind {
+    pub fn severity(&self) -> Severity {
+        match self {
+            IssueKind::EmptyLine => Severity::Info,
+            IssueKind::Repaired { .. } | IssueKind::TypeMismatch { .. } => Severity::Warning,
+            _ => Severity::Error,
+        }
+    }
+}
+
+impl fmt::Display for IssueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IssueKind::EmptyLine => write!(f, "leere Zeile übersprungen"),
+            IssueKind::FieldCount { expected, found } if found > expected => write!(
+                f,
+                "erwartet {expected} Felder, gefunden {found} \
+                 (evtl. nicht maskiertes Trennzeichen in einem Textfeld, siehe --text-column)"
+            ),
+            IssueKind::FieldCount { expected, found } => {
+                write!(f, "erwartet {expected} Felder, gefunden {found}")
+            }
+            IssueKind::InvalidEncoding { encoding } => {
+                write!(f, "ungültige Zeichen für Kodierung {encoding}")
+            }
+            IssueKind::MalformedQuote { field } => write!(
+                f,
+                "Anführungszeichen in Feld {} nicht korrekt maskiert",
+                field + 1
+            ),
+            IssueKind::UnclosedQuote => write!(f, "Anführungszeichen wird nicht geschlossen"),
+            IssueKind::Repaired { column, merged } => write!(
+                f,
+                "nicht maskiertes Trennzeichen in Spalte {column}: {merged} Felder zusammengeführt"
+            ),
+            IssueKind::RepairRejected {
+                expected,
+                found,
+                text_column,
+                column,
+                value,
+                ty,
+            } => write!(
+                f,
+                "erwartet {expected} Felder, gefunden {found}; Reparatur über Spalte \
+                 {text_column} verworfen, da '{value}' in Spalte {column} kein Wert vom Typ {ty} ist"
+            ),
+            IssueKind::TypeMismatch { column, value, ty } => {
+                write!(f, "'{value}' in Spalte {column} ist kein Wert vom Typ {ty}")
+            }
+            IssueKind::Unencodable { encoding } => {
+                write!(
+                    f,
+                    "enthält Zeichen, die in {encoding} nicht darstellbar sind"
+                )
+            }
+        }
+    }
+}
+
+/// Ein Befund.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    /// Zeilennummer in der Datei (1-basiert, Startzeile des Datensatzes).
+    pub line: u64,
+    pub kind: IssueKind,
+    /// Inhalt der Zeile zur Anzeige im Bericht (Zeilenumbrüche als `⏎`).
+    pub content: String,
+}
+
+/// Zusammenfassung eines Laufs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Anzahl Datensätze ohne Kopfzeile und ohne leere Zeilen.
+    pub records: u64,
+    /// fehlerfreie Datensätze (inkl. solcher mit Typ-Warnungen)
+    pub valid: u64,
+    pub repaired: u64,
+    pub invalid: u64,
+    /// gültige Datensätze mit Werten, die nicht zum Spaltentyp passen
+    pub type_warnings: u64,
+    pub empty_lines: u64,
+    pub header_errors: u64,
+    /// Spaltenbezeichnung und Typ (für die Zusammenfassung)
+    pub columns: Vec<(String, ColumnType)>,
+}
+
+impl Summary {
+    /// Datei ist fehlerfrei (Hinweise zu leeren Zeilen zählen nicht).
+    pub fn is_clean(&self) -> bool {
+        self.invalid == 0
+            && self.repaired == 0
+            && self.type_warnings == 0
+            && self.header_errors == 0
+    }
+}
+
+/// Spaltennamen aus der Kopfzeile, für Meldungen.
+struct Columns {
+    names: Vec<String>,
+}
+
+impl Columns {
+    /// `'Name'` bei Kopfzeile, sonst die Spaltennummer.
+    fn label(&self, i: usize) -> String {
+        match self.names.get(i) {
+            Some(n) => format!("'{n}'"),
+            None => format!("{}", i + 1),
+        }
+    }
+}
+
+/// Validiert alle Datensätze aus `records`.
+///
+/// Jeder Befund wird an `on_issue` übergeben. Ist `out` gesetzt, werden die
+/// Kopfzeile und alle gültigen (ggf. reparierten) Datensätze dorthin geschrieben.
+pub fn validate<R: BufRead, W: Write>(
+    records: RecordReader<R>,
+    config: &Config,
+    mut out: Option<&mut OutWriter<W>>,
+    mut on_issue: impl FnMut(&Issue) -> Result<()>,
+) -> Result<Summary> {
+    let mut summary = Summary::default();
+    let mut expected: Option<usize> = None;
+    let mut header_pending = config.has_header;
+    let mut columns = Columns { names: Vec::new() };
+    let mut text_col: Option<usize> = None;
+
+    if !config.has_header
+        && let Some(spec) = &config.text_column
+    {
+        let n = column_number(spec).with_context(|| {
+            format!("--text-column '{spec}': ohne Kopfzeile nur als Nummer möglich")
+        })?;
+        text_col = Some(n);
+    }
+
+    let mut report = |line: u64, kind: IssueKind, raw: &[u8]| {
+        on_issue(&Issue {
+            line,
+            kind,
+            content: display(config.encoding, raw),
+        })
+    };
+
+    for item in records {
+        let (line, raw, parsed) = match item.context("Eingabedatei konnte nicht gelesen werden")? {
+            Item::Empty { line } => {
+                summary.empty_lines += 1;
+                report(line, IssueKind::EmptyLine, b"")?;
+                continue;
+            }
+            Item::Unclosed { line, raw } => {
+                if std::mem::take(&mut header_pending) {
+                    summary.header_errors += 1;
+                } else {
+                    summary.records += 1;
+                    summary.invalid += 1;
+                }
+                report(line, IssueKind::UnclosedQuote, &raw)?;
+                continue;
+            }
+            Item::Record { line, raw, parsed } => (line, raw, parsed),
+        };
+
+        let mut errors = Vec::new();
+        if decode_strict(config.encoding, &raw).is_none() {
+            errors.push(IssueKind::InvalidEncoding {
+                encoding: config.encoding.name(),
+            });
+        }
+        errors.extend(
+            parsed
+                .quote_errors
+                .iter()
+                .map(|&field| IssueKind::MalformedQuote { field }),
+        );
+
+        if std::mem::take(&mut header_pending) {
+            // Kopfzeile: legt Feldanzahl, Spaltennamen und Freitext-Spalte fest.
+            expected = Some(parsed.fields.len());
+            let content = strip_eol(&raw);
+            columns.names = parsed
+                .fields
+                .iter()
+                .map(|f| field_value(config.encoding, content, f).trim().to_string())
+                .collect();
+            if let Some(spec) = &config.text_column {
+                text_col = Some(resolve_text_column(spec, &columns.names)?);
+            }
+            summary.header_errors += errors.len() as u64;
+            for kind in errors {
+                report(line, kind, &raw)?;
+            }
+            write_out(
+                &mut out,
+                line,
+                &raw,
+                &mut summary.header_errors,
+                &mut report,
+            )?;
+            continue;
+        }
+
+        summary.records += 1;
+        let found = parsed.fields.len();
+        let expected = *expected.get_or_insert(found);
+        let mut repaired = None;
+        let mut warnings = Vec::new();
+
+        if found == expected {
+            for (i, value) in type_mismatches(config, &raw, &parsed, None) {
+                warnings.push(IssueKind::TypeMismatch {
+                    column: columns.label(i),
+                    value,
+                    ty: config.types[i],
+                });
+            }
+        } else if let Some(col) = text_col.filter(|_| found > expected && errors.is_empty())
+            && let Some(fixed) = repair(&raw, &parsed, col, expected)
+        {
+            // Reparatur nur übernehmen, wenn danach alle Spaltentypen passen.
+            let reparsed = parse(strip_eol(&fixed), config.delimiter);
+            match type_mismatches(config, &fixed, &reparsed, Some(col))
+                .into_iter()
+                .next()
+            {
+                None => {
+                    warnings.push(IssueKind::Repaired {
+                        column: columns.label(col),
+                        merged: found - expected + 1,
+                    });
+                    repaired = Some(fixed);
+                }
+                Some((i, value)) => errors.push(IssueKind::RepairRejected {
+                    expected,
+                    found,
+                    text_column: columns.label(col),
+                    column: columns.label(i),
+                    value,
+                    ty: config.types[i],
+                }),
+            }
+        } else {
+            errors.push(IssueKind::FieldCount { expected, found });
+        }
+
+        if !errors.is_empty() {
+            summary.invalid += 1;
+            for kind in errors {
+                report(line, kind, &raw)?;
+            }
+            continue;
+        }
+
+        let has_type_warning = warnings
+            .iter()
+            .any(|w| matches!(w, IssueKind::TypeMismatch { .. }));
+        for kind in warnings {
+            report(line, kind, &raw)?;
+        }
+
+        let is_repaired = repaired.is_some();
+        let raw = repaired.unwrap_or(raw);
+        let mut failed = 0;
+        write_out(&mut out, line, &raw, &mut failed, &mut report)?;
+        if failed > 0 {
+            summary.invalid += 1;
+        } else if is_repaired {
+            summary.repaired += 1;
+        } else {
+            summary.valid += 1;
+            summary.type_warnings += has_type_warning as u64;
+        }
+    }
+
+    summary.columns = (0..expected.unwrap_or(0))
+        .map(|i| {
+            let ty = config.types.get(i).copied().unwrap_or(ColumnType::Text);
+            (columns.label(i), ty)
+        })
+        .collect();
+    Ok(summary)
+}
+
+/// Felder, deren Wert nicht zum Spaltentyp passt: `(Spaltenindex, Wert)`.
+/// `skip` = Freitext-Spalte, die nicht geprüft wird.
+fn type_mismatches(
+    config: &Config,
+    raw: &[u8],
+    parsed: &Parsed,
+    skip: Option<usize>,
+) -> Vec<(usize, String)> {
+    let content = strip_eol(raw);
+    parsed
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| Some(i) != skip)
+        .filter_map(|(i, f)| {
+            let ty = *config.types.get(i)?;
+            let value = field_value(config.encoding, content, f);
+            (!ty.matches(&value)).then(|| (i, value.into_owned()))
+        })
+        .collect()
+}
+
+/// Schreibt einen Datensatz in die Ausgabedatei, falls gewünscht. Ist er in der
+/// Zielkodierung nicht darstellbar, wird er gemeldet und `failed` erhöht.
+fn write_out<W: Write>(
+    out: &mut Option<&mut OutWriter<W>>,
+    line: u64,
+    raw: &[u8],
+    failed: &mut u64,
+    report: &mut impl FnMut(u64, IssueKind, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let Some(out) = out else { return Ok(()) };
+    match out.prepare(raw) {
+        Some(bytes) => out
+            .write(&bytes)
+            .context("Ausgabedatei konnte nicht geschrieben werden"),
+        None => {
+            *failed += 1;
+            let encoding = out.target_name().unwrap_or("?");
+            report(line, IssueKind::Unencodable { encoding }, raw)
+        }
+    }
+}
+
+/// Führt die überzähligen Felder ab Spalte `col` zu einem maskierten Feld
+/// zusammen. Alle anderen Bytes bleiben unverändert. `None`, wenn das nicht
+/// eindeutig möglich ist (Spalte außerhalb oder Teile bereits maskiert).
+pub fn repair(raw: &[u8], parsed: &Parsed, col: usize, expected: usize) -> Option<Vec<u8>> {
+    let extra = parsed.fields.len().checked_sub(expected)?;
+    if col >= expected || extra == 0 {
+        return None;
+    }
+    let merged = &parsed.fields[col..=col + extra];
+    if merged.iter().any(|f| f.quoted) {
+        return None;
+    }
+    let content = strip_eol(raw);
+    let (start, end) = (merged[0].start, merged[extra].end);
+
+    let mut fixed = Vec::with_capacity(raw.len() + 8);
+    fixed.extend_from_slice(&content[..start]);
+    fixed.push(b'"');
+    for &b in &content[start..end] {
+        if b == b'"' {
+            fixed.push(b'"');
+        }
+        fixed.push(b);
+    }
+    fixed.push(b'"');
+    fixed.extend_from_slice(&raw[end..]); // Rest inkl. Zeilenende
+    Some(fixed)
+}
+
+/// Spaltennummer (ab 1) → Index.
+fn column_number(spec: &str) -> Option<usize> {
+    spec.trim().parse::<usize>().ok()?.checked_sub(1)
+}
+
+/// Bestimmt den Index der Freitext-Spalte anhand der Kopfzeile.
+fn resolve_text_column(spec: &str, names: &[String]) -> Result<usize> {
+    let index = match column_number(spec) {
+        Some(i) => i,
+        None => match names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(spec.trim()))
+        {
+            Some(i) => i,
+            None => bail!(
+                "--text-column '{spec}' nicht in der Kopfzeile gefunden (Spalten: {})",
+                names.join(", ")
+            ),
+        },
+    };
+    if index >= names.len() {
+        bail!(
+            "--text-column {spec}: die Datei hat nur {} Spalten",
+            names.len()
+        );
+    }
+    Ok(index)
+}
+
+fn display(encoding: &'static Encoding, raw: &[u8]) -> String {
+    let text = decode_lossy(encoding, strip_eol(raw));
+    text.replace("\r\n", "⏎").replace('\n', "⏎")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use encoding_rs::{UTF_8, WINDOWS_1252};
+
+    struct Run {
+        summary: Summary,
+        issues: Vec<Issue>,
+        out: Vec<u8>,
+    }
+
+    fn run_with(data: &[u8], config: Config) -> Result<Run> {
+        let reader = RecordReader::new(data, config.delimiter, 100);
+        let mut out = OutWriter::new(
+            Vec::new(),
+            config.encoding,
+            false,
+            config.encoding,
+            config.encoding,
+        )?;
+        let mut issues = Vec::new();
+        let summary = validate(reader, &config, Some(&mut out), |i| {
+            issues.push(i.clone());
+            Ok(())
+        })?;
+        Ok(Run {
+            summary,
+            issues,
+            out: out.finish()?,
+        })
+    }
+
+    fn config() -> Config {
+        Config {
+            delimiter: b';',
+            has_header: true,
+            encoding: UTF_8,
+            text_column: None,
+            types: Vec::new(),
+        }
+    }
+
+    fn run(data: &str) -> Run {
+        run_with(data.as_bytes(), config()).unwrap()
+    }
+
+    fn kinds(r: &Run) -> Vec<(u64, IssueKind)> {
+        r.issues.iter().map(|i| (i.line, i.kind.clone())).collect()
+    }
+
+    #[test]
+    fn valid_file_is_copied_byte_for_byte() {
+        let data = "a;b\r\n\"x\";\"y \"\"z\"\"\"\r\n1;2";
+        let r = run(data);
+        assert!(r.summary.is_clean());
+        assert_eq!(r.summary.records, 2);
+        assert_eq!(r.out, data.as_bytes());
+    }
+
+    #[test]
+    fn wrong_field_count_is_reported_and_dropped() {
+        let r = run("a;b\n1;2\n3;4;5\n6\n7;8\n");
+        assert_eq!(r.summary.invalid, 2);
+        assert_eq!(r.summary.valid, 2);
+        assert_eq!(
+            kinds(&r),
+            [
+                (
+                    3,
+                    IssueKind::FieldCount {
+                        expected: 2,
+                        found: 3
+                    }
+                ),
+                (
+                    4,
+                    IssueKind::FieldCount {
+                        expected: 2,
+                        found: 1
+                    }
+                ),
+            ]
+        );
+        assert_eq!(r.out, b"a;b\n1;2\n7;8\n");
+    }
+
+    #[test]
+    fn empty_lines_are_skipped_and_noted() {
+        let r = run("a;b\n\n1;2\n   \n");
+        assert!(r.summary.is_clean());
+        assert_eq!(r.summary.empty_lines, 2);
+        assert_eq!(
+            kinds(&r),
+            [(2, IssueKind::EmptyLine), (4, IssueKind::EmptyLine)]
+        );
+        assert_eq!(r.out, b"a;b\n1;2\n");
+    }
+
+    #[test]
+    fn quote_errors() {
+        let r = run("a;b\n1;\"er sagte \"nein\"\"\n2;\"offen\n3;x\n");
+        assert_eq!(
+            kinds(&r),
+            [
+                (2, IssueKind::MalformedQuote { field: 1 }),
+                (3, IssueKind::UnclosedQuote),
+            ]
+        );
+        assert_eq!(r.out, b"a;b\n3;x\n");
+    }
+
+    #[test]
+    fn invalid_utf8_is_reported() {
+        let r = run_with(b"a;b\n1;\xff\n", config()).unwrap();
+        assert_eq!(r.summary.invalid, 1);
+        assert_eq!(
+            r.issues[0].kind,
+            IssueKind::InvalidEncoding { encoding: "UTF-8" }
+        );
+    }
+
+    #[test]
+    fn latin1_is_passed_through_unchanged() {
+        let data = b"name;ort\nM\xfcller;K\xf6ln\n";
+        let cfg = Config {
+            encoding: WINDOWS_1252,
+            ..config()
+        };
+        let r = run_with(data, cfg).unwrap();
+        assert!(r.summary.is_clean());
+        assert_eq!(r.out, data);
+    }
+
+    #[test]
+    fn repairs_unescaped_delimiter_in_text_column() {
+        let cfg = Config {
+            text_column: Some("Beschreibung".into()),
+            ..config()
+        };
+        let data = "id;Beschreibung;preis\r\n\
+                    1;Schraube;0,10\r\n\
+                    2;Mutter; verzinkt; M8;0,05\r\n\
+                    3;5\" Rohr; lang;9,90\r\n";
+        let r = run_with(data.as_bytes(), cfg).unwrap();
+        assert_eq!(r.summary.repaired, 2);
+        assert_eq!(r.summary.valid, 1);
+        assert_eq!(
+            kinds(&r),
+            [
+                (
+                    3,
+                    IssueKind::Repaired {
+                        column: "'Beschreibung'".into(),
+                        merged: 3
+                    }
+                ),
+                (
+                    4,
+                    IssueKind::Repaired {
+                        column: "'Beschreibung'".into(),
+                        merged: 2
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            String::from_utf8(r.out).unwrap(),
+            "id;Beschreibung;preis\r\n\
+             1;Schraube;0,10\r\n\
+             2;\"Mutter; verzinkt; M8\";0,05\r\n\
+             3;\"5\"\" Rohr; lang\";9,90\r\n"
+        );
+    }
+
+    #[test]
+    fn text_column_by_number_and_unknown_name() {
+        let cfg = Config {
+            text_column: Some("2".into()),
+            ..config()
+        };
+        let r = run_with(b"a;b;c\n1;x;y;2\n", cfg).unwrap();
+        assert_eq!(r.out, b"a;b;c\n1;\"x;y\";2\n");
+
+        let cfg = Config {
+            text_column: Some("gibtsnicht".into()),
+            ..config()
+        };
+        assert!(run_with(b"a;b\n", cfg).is_err());
+    }
+
+    #[test]
+    fn too_few_fields_are_not_repaired() {
+        let cfg = Config {
+            text_column: Some("b".into()),
+            ..config()
+        };
+        let r = run_with(b"a;b;c\n1;2\n", cfg).unwrap();
+        assert_eq!(r.summary.invalid, 1);
+    }
+
+    use ColumnType::{Integer, Number, Text};
+
+    fn typed(text_column: &str) -> Config {
+        Config {
+            text_column: Some(text_column.into()),
+            types: vec![Integer, Text, Number],
+            ..config()
+        }
+    }
+
+    #[test]
+    fn repair_accepted_when_types_fit() {
+        let r = run_with(b"id;Text;Betrag\n1;a; b;1,50\n", typed("Text")).unwrap();
+        assert_eq!(r.summary.repaired, 1);
+        assert_eq!(r.out, b"id;Text;Betrag\n1;\"a; b\";1,50\n");
+    }
+
+    #[test]
+    fn repair_rejected_when_types_do_not_fit() {
+        // "zu;viele" wäre als Betrag "viele" – keine Zahl
+        let r = run_with(b"id;Text;Betrag\n3;Fehler;zu;viele\n", typed("Text")).unwrap();
+        assert_eq!(r.summary.invalid, 1);
+        assert_eq!(r.summary.repaired, 0);
+        assert_eq!(
+            r.issues[0].kind,
+            IssueKind::RepairRejected {
+                expected: 3,
+                found: 4,
+                text_column: "'Text'".into(),
+                column: "'Betrag'".into(),
+                value: "viele".into(),
+                ty: Number,
+            }
+        );
+        assert_eq!(r.out, b"id;Text;Betrag\n");
+    }
+
+    #[test]
+    fn type_mismatch_in_regular_row_is_a_warning() {
+        let r = run_with(b"id;Text;Betrag\nx;a;1\n2;b;\"\"\n", typed("Text")).unwrap();
+        assert_eq!(r.summary.valid, 2);
+        assert_eq!(r.summary.type_warnings, 1);
+        assert!(!r.summary.is_clean());
+        assert_eq!(
+            r.issues[0].kind,
+            IssueKind::TypeMismatch {
+                column: "'id'".into(),
+                value: "x".into(),
+                ty: Integer,
+            }
+        );
+        assert_eq!(r.issues[0].kind.severity(), Severity::Warning);
+        // Zeile bleibt in der Ausgabe, leere Werte sind erlaubt
+        assert_eq!(r.out, b"id;Text;Betrag\nx;a;1\n2;b;\"\"\n");
+    }
+
+    #[test]
+    fn summary_lists_column_types() {
+        let r = run_with(b"id;Text;Betrag\n1;a;2\n", typed("Text")).unwrap();
+        assert_eq!(
+            r.summary.columns,
+            [
+                ("'id'".to_string(), Integer),
+                ("'Text'".to_string(), Text),
+                ("'Betrag'".to_string(), Number),
+            ]
+        );
+    }
+
+    #[test]
+    fn inferred_types_drive_repair_end_to_end() {
+        let data = "id;Beschreibung;Betrag\n\
+                    1;Apfel;1,50\n2;Birne;2,00\n3;Kiwi;0,99\n4;Mango;3\n5;Pflaume;1.234,56\n\
+                    6;Schraube; verzinkt;0,10\n\
+                    7;Fehler;zu;viele\n";
+        let types = crate::types::infer(RecordReader::new(data.as_bytes(), b';', 100), UTF_8, true)
+            .unwrap();
+        assert_eq!(types, [Integer, Text, Number]);
+        let cfg = Config {
+            text_column: Some("Beschreibung".into()),
+            types,
+            ..config()
+        };
+        let r = run_with(data.as_bytes(), cfg).unwrap();
+        assert_eq!(r.summary.repaired, 1);
+        assert_eq!(r.summary.invalid, 1);
+        assert!(
+            String::from_utf8(r.out)
+                .unwrap()
+                .contains("6;\"Schraube; verzinkt\";0,10\n")
+        );
+    }
+}

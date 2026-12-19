@@ -1,0 +1,191 @@
+//! End-to-End-Tests für das csvlint-Binary.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+/// Eigenes Temp-Verzeichnis pro Test.
+fn tmp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("csvlint-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn csvlint(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_csvlint"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn latin1_with_errors_out_is_byte_identical() {
+    let dir = tmp("latin1");
+    let input = dir.join("in.csv");
+    let out = dir.join("out.csv");
+    let report = dir.join("report.txt");
+    fs::write(
+        &input,
+        b"Name;Ort;Betrag\r\nM\xfcller;\"K\xf6ln, Innenstadt\";1,50\r\n\r\nFehler;zu;viele;Felder\r\nWei\xdf;Graz;2\r\n",
+    )
+    .unwrap();
+
+    let o = csvlint(&[
+        input.as_os_str(),
+        "-out".as_ref(),
+        out.as_os_str(),
+        "-report".as_ref(),
+        report.as_os_str(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        stdout(&o).is_empty(),
+        "Bericht darf nicht auf stdout landen"
+    );
+
+    assert_eq!(
+        fs::read(&out).unwrap(),
+        b"Name;Ort;Betrag\r\nM\xfcller;\"K\xf6ln, Innenstadt\";1,50\r\nWei\xdf;Graz;2\r\n"
+    );
+    let report = fs::read_to_string(&report).unwrap();
+    assert!(
+        report.contains("Zeile 3 [Hinweis]: leere Zeile"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Zeile 4 [Fehler]: erwartet 3 Felder, gefunden 4"),
+        "{report}"
+    );
+    assert!(report.contains("windows-1252 (erkannt)"), "{report}");
+    assert!(report.contains("';' (erkannt)"), "{report}");
+}
+
+#[test]
+fn utf16_input_with_conversion_and_repair() {
+    let dir = tmp("utf16");
+    let input = dir.join("in.csv");
+    let out = dir.join("out.csv");
+    let text = "id\tText\tWert\n1\tÄpfel\t3\n2\tBirnen\tgrün\t4\n";
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(&input, bytes).unwrap();
+
+    let o = csvlint(&[
+        input.as_os_str(),
+        "--out".as_ref(),
+        out.as_os_str(),
+        "--out-encoding".as_ref(),
+        "utf8".as_ref(),
+        "--text-column".as_ref(),
+        "Text".as_ref(),
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let report = stdout(&o);
+    assert!(
+        report.contains("[Warnung]: nicht maskiertes Trennzeichen in Spalte 'Text'"),
+        "{report}"
+    );
+    assert!(report.contains("UTF-16LE mit BOM (erkannt)"), "{report}");
+    assert!(report.contains("TAB (erkannt)"), "{report}");
+
+    // UTF-8 mit BOM, weil die Quelle eine BOM hatte
+    assert_eq!(
+        fs::read(&out).unwrap(),
+        "\u{feff}id\tText\tWert\n1\tÄpfel\t3\n2\t\"Birnen\tgrün\"\t4\n".as_bytes()
+    );
+}
+
+#[test]
+fn clean_file_exits_zero_and_explicit_options_win() {
+    let dir = tmp("clean");
+    let input = dir.join("in.csv");
+    fs::write(&input, "a|b\n1|2\n").unwrap();
+    let o = csvlint(&[
+        input.as_os_str(),
+        "-d".as_ref(),
+        "|".as_ref(),
+        "-e".as_ref(),
+        "utf8".as_ref(),
+    ]);
+    assert_eq!(o.status.code(), Some(0));
+    let report = stdout(&o);
+    assert!(report.contains("Trennzeichen:      '|'\n"), "{report}");
+    assert!(report.contains("Kodierung:         UTF-8\n"), "{report}");
+}
+
+#[test]
+fn runtime_errors_exit_two() {
+    let o = csvlint(&["gibt-es-nicht.csv".as_ref()]);
+    assert_eq!(o.status.code(), Some(2));
+
+    let dir = tmp("badcol");
+    let input = dir.join("in.csv");
+    fs::write(&input, "a;b\n1;2\n").unwrap();
+    let o = csvlint(&[input.as_os_str(), "-text-column".as_ref(), "x".as_ref()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nicht in der Kopfzeile gefunden"));
+}
+
+#[test]
+fn implausible_repair_is_rejected_using_inferred_types() {
+    let dir = tmp("types");
+    let input = dir.join("in.csv");
+    let out = dir.join("out.csv");
+    fs::write(
+        &input,
+        "id;Text;Betrag\n1;a;1,50\n2;b;2\n3;c;0,99\n4;d;3,10\n5;e;7\n\
+         6;Schraube; verzinkt;0,10\n7;Fehler;zu;viele\n8;f;x\n",
+    )
+    .unwrap();
+
+    let args = [
+        input.as_os_str(),
+        "-t".as_ref(),
+        "Text".as_ref(),
+        "-out".as_ref(),
+        out.as_os_str(),
+    ];
+    let o = csvlint(&args);
+    assert_eq!(o.status.code(), Some(1));
+    let report = stdout(&o);
+    assert!(
+        report.contains("Zeile 7 [Warnung]: nicht maskiertes Trennzeichen"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Zeile 8 [Fehler]: erwartet 3 Felder, gefunden 4; Reparatur"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Zeile 9 [Warnung]: 'x' in Spalte 'Betrag' ist kein Wert vom Typ Zahl"),
+        "{report}"
+    );
+    assert!(report.contains("'Betrag': Zahl"), "{report}");
+    let written = fs::read_to_string(&out).unwrap();
+    assert!(written.contains("6;\"Schraube; verzinkt\";0,10\n"));
+    assert!(!written.contains("Fehler"));
+    assert!(
+        written.contains("8;f;x\n"),
+        "Zeilen mit Typ-Warnung bleiben erhalten"
+    );
+
+    // ohne Typprüfung wird wie bisher repariert
+    let mut args = args.to_vec();
+    args.push("--no-type-check".as_ref());
+    let report = stdout(&csvlint(&args));
+    assert!(
+        report.contains("Zeile 8 [Warnung]: nicht maskiertes Trennzeichen"),
+        "{report}"
+    );
+    assert!(!report.contains("Spaltentypen"), "{report}");
+}

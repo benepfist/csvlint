@@ -1,0 +1,12 @@
+id;Beschreibung;Betrag;Datum
+1;"Meier, Hans";10,50;01.03.2026
+2;Schraube; verzinkt; M8;0,10;02.03.2026
+
+3;Fehler;zu;viele;03.03.2026
+4;"er sagte "nein"";7;04.03.2026
+5;"nicht geschlossen;8;05.03.2026
+6;Mutter;9;06.03.2026
+7;Scheibe;1.234,00;07.03.2026
+8;Dübel;0,05;gestern
+9;Nagel;0,02;09.03.2026
+10;Haken;3,20;10.03.2026

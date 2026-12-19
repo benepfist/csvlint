@@ -1,0 +1,98 @@
+//! Ausgabe des Berichts (stdout oder Datei).
+
+use std::io::{self, Write};
+
+use crate::validator::{Issue, Summary};
+
+/// Rahmendaten eines Laufs für die Zusammenfassung.
+#[derive(Debug, Clone)]
+pub struct RunInfo {
+    pub delimiter: u8,
+    pub delimiter_detected: bool,
+    pub encoding: &'static str,
+    pub encoding_detected: bool,
+    pub bom: bool,
+    /// Spaltentypen wurden erkannt und geprüft.
+    pub type_check: bool,
+}
+
+/// Schreibt Befunde und Zusammenfassung als Text.
+///
+/// TODO: weitere Formate (z.B. JSON, CSV) über `--format`.
+pub struct Reporter {
+    out: Box<dyn Write>,
+}
+
+impl Reporter {
+    pub fn new(out: Box<dyn Write>) -> Self {
+        Self { out }
+    }
+
+    pub fn issue(&mut self, issue: &Issue) -> io::Result<()> {
+        write!(
+            self.out,
+            "Zeile {} [{}]: {}",
+            issue.line,
+            issue.kind.severity(),
+            issue.kind
+        )?;
+        if issue.content.is_empty() {
+            writeln!(self.out)
+        } else {
+            writeln!(self.out, " | {}", issue.content)
+        }
+    }
+
+    pub fn summary(&mut self, summary: &Summary, info: &RunInfo) -> io::Result<()> {
+        let auto = |detected: bool| if detected { " (erkannt)" } else { "" };
+        let w = &mut self.out;
+        writeln!(w)?;
+        writeln!(
+            w,
+            "Kodierung:         {}{}{}",
+            info.encoding,
+            if info.bom { " mit BOM" } else { "" },
+            auto(info.encoding_detected)
+        )?;
+        writeln!(
+            w,
+            "Trennzeichen:      {}{}",
+            display_delimiter(info.delimiter),
+            auto(info.delimiter_detected)
+        )?;
+        writeln!(w, "Datensätze:        {}", summary.records)?;
+        writeln!(w, "  gültig:          {}", summary.valid)?;
+        if summary.type_warnings > 0 {
+            writeln!(w, "    davon mit Typ-Warnung: {}", summary.type_warnings)?;
+        }
+        if summary.repaired > 0 {
+            writeln!(w, "  repariert:       {}", summary.repaired)?;
+        }
+        writeln!(w, "  fehlerhaft:      {}", summary.invalid)?;
+        if summary.header_errors > 0 {
+            writeln!(w, "Fehler Kopfzeile:  {}", summary.header_errors)?;
+        }
+        if summary.empty_lines > 0 {
+            writeln!(
+                w,
+                "Leere Zeilen:      {} (übersprungen)",
+                summary.empty_lines
+            )?;
+        }
+        if info.type_check && !summary.columns.is_empty() {
+            writeln!(w, "Spaltentypen:")?;
+            for (name, ty) in &summary.columns {
+                writeln!(w, "  {name}: {ty}")?;
+            }
+        }
+        w.flush()
+    }
+}
+
+pub fn display_delimiter(delimiter: u8) -> String {
+    match delimiter {
+        b'\t' => "TAB".to_string(),
+        b' ' => "Leerzeichen".to_string(),
+        d => format!("'{}'", d as char),
+    }
+}
