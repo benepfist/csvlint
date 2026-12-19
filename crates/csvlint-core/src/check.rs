@@ -320,6 +320,7 @@ fn run_inner(
             read_as: detected.bom_mismatch().then(|| source.name()),
         }),
         fixes: opts.fixes,
+        cr_line_breaks: line_break == b'\r',
     };
     control.start(Phase::Validating);
     let records = open_records()?;

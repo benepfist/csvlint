@@ -60,9 +60,11 @@ impl Detected {
 
 /// Ermittelt die Kodierung.
 ///
-/// Reihenfolge: BOM → UTF-16 ohne BOM (Muster von Null-Bytes) → gültiges
-/// UTF-8 in der gesamten Datei (`rest` liefert die Datei ab Anfang) →
-/// Fallback Windows-1252 (Obermenge von Latin-1).
+/// Reihenfolge: BOM → UTF-16 ohne BOM (Muster von Null-Bytes) → UTF-8, wenn
+/// die gesamte Datei (`rest` liefert sie ab Anfang) gültig ist oder die
+/// gültigen UTF-8-Zeichen gegenüber den ungültigen Stellen überwiegen
+/// (gemischte Datei, die abweichenden Zeilen meldet der Validator) →
+/// sonst Windows-1252 (Obermenge von Latin-1).
 pub fn detect(sample: &[u8], rest: impl Read) -> io::Result<Detected> {
     if let Some((encoding, bom_len)) = Encoding::for_bom(sample) {
         return Ok(Detected {
@@ -73,8 +75,14 @@ pub fn detect(sample: &[u8], rest: impl Read) -> io::Result<Detected> {
     }
     let encoding = match detect_utf16_without_bom(sample) {
         Some(encoding) => encoding,
-        None if is_utf8(rest)? => UTF_8,
-        None => WINDOWS_1252,
+        None => {
+            let stats = utf8_stats(rest)?;
+            if stats.invalid == 0 || stats.multibyte > stats.invalid {
+                UTF_8
+            } else {
+                WINDOWS_1252
+            }
+        }
     };
     Ok(Detected {
         encoding,
@@ -110,26 +118,61 @@ fn detect_utf16_without_bom(sample: &[u8]) -> Option<&'static Encoding> {
     }
 }
 
-/// Prüft einen Datenstrom vollständig auf gültiges UTF-8.
-fn is_utf8(mut r: impl Read) -> io::Result<bool> {
+/// Zählung über einen Datenstrom.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Utf8Stats {
+    /// gültige Mehrbyte-Zeichen (Nicht-ASCII)
+    multibyte: u64,
+    /// ungültige Stellen
+    invalid: u64,
+}
+
+/// Zählt gültige UTF-8-Mehrbytezeichen und ungültige Stellen.
+fn utf8_stats(mut r: impl Read) -> io::Result<Utf8Stats> {
+    fn leads(bytes: &[u8]) -> u64 {
+        bytes.iter().filter(|&&b| b >= 0xC0).count() as u64
+    }
+    let mut stats = Utf8Stats::default();
     let mut buf = vec![0u8; 64 * 1024];
     let mut carry = 0;
     loop {
         let n = r.read(&mut buf[carry..])?;
-        if n == 0 {
-            return Ok(carry == 0);
-        }
         let len = carry + n;
-        match std::str::from_utf8(&buf[..len]) {
-            Ok(_) => carry = 0,
-            Err(e) if e.error_len().is_some() => return Ok(false),
-            Err(e) => {
-                // unvollständiges Zeichen am Pufferende: in den nächsten Durchlauf übernehmen
-                let valid = e.valid_up_to();
-                buf.copy_within(valid..len, 0);
-                carry = len - valid;
+        let eof = n == 0;
+        let mut pos = 0;
+        while pos < len {
+            match std::str::from_utf8(&buf[pos..len]) {
+                Ok(s) => {
+                    stats.multibyte += leads(s.as_bytes());
+                    pos = len;
+                }
+                Err(e) => {
+                    let valid = pos + e.valid_up_to();
+                    stats.multibyte += leads(&buf[pos..valid]);
+                    match e.error_len() {
+                        Some(bad) => {
+                            stats.invalid += 1;
+                            pos = valid + bad;
+                        }
+                        // unvollständiges Zeichen am Ende
+                        None if eof => {
+                            stats.invalid += 1;
+                            pos = len;
+                        }
+                        // am Pufferende: in den nächsten Durchlauf übernehmen
+                        None => {
+                            pos = valid;
+                            break;
+                        }
+                    }
+                }
             }
         }
+        if eof {
+            return Ok(stats);
+        }
+        buf.copy_within(pos..len, 0);
+        carry = len - pos;
     }
 }
 
@@ -226,9 +269,27 @@ mod tests {
         // 'ä' (2 Bytes) genau über der 64-KiB-Grenze
         let mut data = vec![b'a'; 64 * 1024 - 1];
         data.extend_from_slice("ä".as_bytes());
-        assert!(is_utf8(&data[..]).unwrap());
+        let s = utf8_stats(&data[..]).unwrap();
+        assert_eq!((s.multibyte, s.invalid), (1, 0));
         data.push(0xff);
-        assert!(!is_utf8(&data[..]).unwrap());
+        assert_eq!(utf8_stats(&data[..]).unwrap().invalid, 1);
+        // abgeschnittenes Zeichen am Dateiende
+        assert_eq!(utf8_stats(&"ä".as_bytes()[..1]).unwrap().invalid, 1);
+    }
+
+    #[test]
+    fn mixed_files_follow_the_majority() {
+        // überwiegend UTF-8, eine Zeile Windows-1252
+        let data = "Größe;Maß\nÄpfel;Öl\n"
+            .as_bytes()
+            .iter()
+            .chain(b"M\xfcller;x\n");
+        let data: Vec<u8> = data.copied().collect();
+        assert_eq!(det(&data).encoding, UTF_8);
+        // überwiegend Windows-1252, eine Zeile UTF-8
+        let mut data = b"Gr\xf6\xdfe;Ma\xdf\n\xc4pfel;\xd6l\n".to_vec();
+        data.extend_from_slice("Müller;x\n".as_bytes());
+        assert_eq!(det(&data).encoding, WINDOWS_1252);
     }
 
     #[test]

@@ -5,15 +5,22 @@
 //!   (`"er sagte "nein""` → `"er sagte ""nein"""`)
 //! - `eol`: fehlendes Zeilenende in der letzten Zeile ergänzen
 //! - `header`: leere und doppelte Spaltennamen eindeutig machen
+//! - `encoding`: Zeilen in der jeweils anderen Kodierung (UTF-8 ↔ Windows-1252)
+//!   in die Kodierung der Datei umwandeln
+//! - `join`: umgebrochene Zeilen zusammenführen, wenn die Feldanzahl dann passt
+//! - `cr`: einzelne Wagenrücklaufzeichen (CR) mitten in der Zeile bereinigen
+//! - `unclosed`: nicht geschlossenes Anführungszeichen am Zeilenende schließen
+//!   oder als normales Zeichen behandeln, je nachdem, wobei die Feldanzahl passt
+//! - `fill`: fehlende Felder am Zeilenende leer auffüllen
 //!
 //! Alle Funktionen arbeiten auf den Originalbytes eines Datensatzes und ändern
 //! nur die betroffene Stelle; der Rest bleibt byte-genau erhalten.
 
 use std::fmt;
 
-use encoding_rs::Encoding;
+use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 
-use crate::encoding::encode;
+use crate::encoding::{decode_strict, encode};
 use crate::parse::{Field, Parsed, parse, strip_eol};
 
 /// Eine Korrekturart.
@@ -23,10 +30,25 @@ pub enum Fix {
     Quotes,
     Eol,
     Header,
+    Encoding,
+    Join,
+    Cr,
+    Unclosed,
+    Fill,
 }
 
 impl Fix {
-    pub const ALL: [Fix; 4] = [Fix::Trailing, Fix::Quotes, Fix::Eol, Fix::Header];
+    pub const ALL: [Fix; 9] = [
+        Fix::Trailing,
+        Fix::Quotes,
+        Fix::Eol,
+        Fix::Header,
+        Fix::Encoding,
+        Fix::Join,
+        Fix::Cr,
+        Fix::Unclosed,
+        Fix::Fill,
+    ];
 
     /// Name für `--fix`.
     pub fn name(self) -> &'static str {
@@ -35,6 +57,11 @@ impl Fix {
             Fix::Quotes => "quotes",
             Fix::Eol => "eol",
             Fix::Header => "header",
+            Fix::Encoding => "encoding",
+            Fix::Join => "join",
+            Fix::Cr => "cr",
+            Fix::Unclosed => "unclosed",
+            Fix::Fill => "fill",
         }
     }
 
@@ -45,6 +72,11 @@ impl Fix {
             Fix::Quotes => "nicht verdoppelte Anführungszeichen maskieren",
             Fix::Eol => "fehlendes Zeilenende am Dateiende ergänzen",
             Fix::Header => "leere und doppelte Spaltennamen eindeutig machen",
+            Fix::Encoding => "Zeilen in anderer Kodierung umwandeln (UTF-8 ↔ Windows-1252)",
+            Fix::Join => "umgebrochene Zeilen zusammenführen",
+            Fix::Cr => "einzelne CR-Zeichen mitten in der Zeile bereinigen",
+            Fix::Unclosed => "nicht geschlossene Anführungszeichen reparieren",
+            Fix::Fill => "fehlende Felder am Zeilenende leer auffüllen",
         }
     }
 }
@@ -62,6 +94,11 @@ pub struct Fixes {
     pub quotes: bool,
     pub eol: bool,
     pub header: bool,
+    pub encoding: bool,
+    pub join: bool,
+    pub cr: bool,
+    pub unclosed: bool,
+    pub fill: bool,
 }
 
 impl Fixes {
@@ -70,6 +107,11 @@ impl Fixes {
         quotes: true,
         eol: true,
         header: true,
+        encoding: true,
+        join: true,
+        cr: true,
+        unclosed: true,
+        fill: true,
     };
 
     pub fn contains(&self, fix: Fix) -> bool {
@@ -78,16 +120,27 @@ impl Fixes {
             Fix::Quotes => self.quotes,
             Fix::Eol => self.eol,
             Fix::Header => self.header,
+            Fix::Encoding => self.encoding,
+            Fix::Join => self.join,
+            Fix::Cr => self.cr,
+            Fix::Unclosed => self.unclosed,
+            Fix::Fill => self.fill,
         }
     }
 
     pub fn set(&mut self, fix: Fix, on: bool) {
-        match fix {
-            Fix::Trailing => self.trailing = on,
-            Fix::Quotes => self.quotes = on,
-            Fix::Eol => self.eol = on,
-            Fix::Header => self.header = on,
-        }
+        let flag = match fix {
+            Fix::Trailing => &mut self.trailing,
+            Fix::Quotes => &mut self.quotes,
+            Fix::Eol => &mut self.eol,
+            Fix::Header => &mut self.header,
+            Fix::Encoding => &mut self.encoding,
+            Fix::Join => &mut self.join,
+            Fix::Cr => &mut self.cr,
+            Fix::Unclosed => &mut self.unclosed,
+            Fix::Fill => &mut self.fill,
+        };
+        *flag = on;
     }
 }
 
@@ -123,6 +176,238 @@ pub fn combine(fixes: &[Fixes]) -> Fixes {
         }
     }
     all
+}
+
+/// Zeile in der „anderen“ Kodierung einer gemischten Datei.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignLine {
+    /// vermutete Kodierung der Zeile
+    pub line_encoding: &'static Encoding,
+    /// Zeile in der Kodierung der Datei; `None`, wenn ein Zeichen dort nicht
+    /// darstellbar ist
+    pub converted: Option<Vec<u8>>,
+}
+
+/// Erkennt Zeilen, die in der jeweils anderen der beiden häufigen Kodierungen
+/// vorliegen: Windows-1252 in einer UTF-8-Datei (ungültiges UTF-8) oder UTF-8
+/// in einer Windows-1252-Datei (gültiges UTF-8 mit Nicht-ASCII-Zeichen).
+/// `None` für passende Zeilen und für andere Kodierungen.
+pub fn foreign_encoding(encoding: &'static Encoding, raw: &[u8]) -> Option<ForeignLine> {
+    if encoding == UTF_8 {
+        if decode_strict(UTF_8, raw).is_some() {
+            return None;
+        }
+        let (text, _) = WINDOWS_1252.decode_without_bom_handling(raw);
+        Some(ForeignLine {
+            line_encoding: WINDOWS_1252,
+            converted: Some(text.into_owned().into_bytes()),
+        })
+    } else if encoding == WINDOWS_1252 {
+        if raw.is_ascii() {
+            return None;
+        }
+        let text = std::str::from_utf8(raw).ok()?;
+        Some(ForeignLine {
+            line_encoding: UTF_8,
+            converted: encode(WINDOWS_1252, text),
+        })
+    } else {
+        None
+    }
+}
+
+/// Enthält der Inhalt ein `\r`, das nicht zu einem `\r\n` gehört?
+pub fn has_lone_cr(content: &[u8]) -> bool {
+    content
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && content.get(i + 1) != Some(&b'\n'))
+}
+
+/// Bereinigt einzelne `\r` mitten in der Zeile: In maskierten Feldern werden
+/// sie zum Zeilenumbruch (`\n`), sonst zu einem Leerzeichen; am Feldrand oder
+/// neben einem Leerzeichen entfallen sie. `None`, wenn es keine gibt.
+pub fn replace_lone_cr(raw: &[u8], parsed: &Parsed) -> Option<Vec<u8>> {
+    let content = strip_eol(raw);
+    if !has_lone_cr(content) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0;
+    for f in &parsed.fields {
+        out.extend_from_slice(&content[pos..f.start]); // Trennzeichen
+        let v = &content[f.start..f.end];
+        for (i, &b) in v.iter().enumerate() {
+            if b != b'\r' || v.get(i + 1) == Some(&b'\n') {
+                out.push(b);
+            } else if f.quoted {
+                out.push(b'\n');
+            } else if i > 0 && i + 1 < v.len() && v[i - 1] != b' ' && v[i + 1] != b' ' {
+                out.push(b' ');
+            }
+        }
+        pos = f.end;
+    }
+    out.extend_from_slice(&raw[pos..]); // Zeilenende
+    Some(out)
+}
+
+/// Ergebnis von [`join_lines`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Join {
+    /// zusammengeführter Datensatz und Index des zusammengeführten Felds
+    Done(Vec<u8>, usize),
+    /// noch zu wenige Felder: eine weitere Zeile anhängen
+    NeedMore,
+    /// nicht eindeutig möglich
+    Impossible,
+}
+
+/// Führt eine Zeile mit zu wenigen Feldern mit Folgezeilen zusammen.
+///
+/// `first` ist der Datensatz mit `first_parsed`, `next` die folgenden
+/// physischen Zeilen (inkl. Zeilenende). Das letzte Feld von `first`, die
+/// mittleren Zeilen und das erste Feld der letzten Zeile werden zu einem
+/// maskierten Feld; die Zeilenumbrüche bleiben darin erhalten.
+///
+/// Gelingt nur, wenn danach genau `expected` Felder vorliegen, keiner der
+/// Teile maskiert ist und keine Folgezeile leer ist.
+pub fn join_lines(
+    first: &[u8],
+    first_parsed: &Parsed,
+    next: &[&[u8]],
+    delimiter: u8,
+    expected: usize,
+) -> Join {
+    let found = first_parsed.fields.len();
+    let Some(&last) = first_parsed.fields.last() else {
+        return Join::Impossible;
+    };
+    if found >= expected || last.quoted {
+        return Join::Impossible;
+    }
+    let mut count = found;
+    let mut tail_start = 0; // Beginn der letzten Zeile in `joined`
+    let mut joined = first.to_vec();
+    let mut first_field_end = 0;
+    for (i, line) in next.iter().enumerate() {
+        let content = strip_eol(line);
+        if content.iter().all(u8::is_ascii_whitespace) {
+            return Join::Impossible;
+        }
+        let p = parse(content, delimiter);
+        if !p.complete || !p.quote_errors.is_empty() || p.fields[0].quoted {
+            return Join::Impossible;
+        }
+        tail_start = joined.len();
+        joined.extend_from_slice(line);
+        count += p.fields.len() - 1;
+        first_field_end = p.fields[0].end;
+        if count >= expected && i + 1 < next.len() {
+            return Join::Impossible; // schon vor der letzten Zeile voll
+        }
+    }
+    if next.is_empty() || count < expected {
+        return Join::NeedMore;
+    }
+    if count > expected {
+        return Join::Impossible;
+    }
+
+    let (start, end) = (last.start, tail_start + first_field_end);
+    let mut fixed = Vec::with_capacity(joined.len() + 8);
+    fixed.extend_from_slice(&joined[..start]);
+    fixed.push(b'"');
+    for &b in &joined[start..end] {
+        if b == b'"' {
+            fixed.push(b'"');
+        }
+        fixed.push(b);
+    }
+    fixed.push(b'"');
+    fixed.extend_from_slice(&joined[end..]);
+    let check = parse(strip_eol(&fixed), delimiter);
+    if check.complete && check.quote_errors.is_empty() && check.fields.len() == expected {
+        Join::Done(fixed, found - 1)
+    } else {
+        Join::Impossible
+    }
+}
+
+/// Wie ein nicht geschlossenes Anführungszeichen repariert wurde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteRepair {
+    /// am Zeilenende geschlossen: `5;"offen` → `5;"offen"`
+    Closed,
+    /// als normales Zeichen behandelt: `5;"offen;8` → `5;"""offen";8`
+    Literal,
+}
+
+/// Repariert eine Zeile mit nicht geschlossenem Anführungszeichen. Versucht
+/// zuerst, das Feld am Zeilenende zu schließen, dann, das öffnende `"` als
+/// normales Zeichen zu behandeln. Übernommen wird die erste Variante, nach der
+/// die Zeile fehlerfrei genau `expected` Felder hat.
+pub fn repair_unclosed(
+    raw: &[u8],
+    delimiter: u8,
+    expected: usize,
+) -> Option<(Vec<u8>, QuoteRepair)> {
+    let content = strip_eol(raw);
+    let eol = &raw[content.len()..];
+    let parsed = parse(content, delimiter);
+    if parsed.complete {
+        return None;
+    }
+    let fits = |bytes: &[u8]| {
+        let p = parse(bytes, delimiter);
+        p.complete && p.quote_errors.is_empty() && p.fields.len() == expected
+    };
+
+    // a) am Zeilenende schließen
+    let mut closed = content.to_vec();
+    closed.push(b'"');
+    if fits(&closed) {
+        closed.extend_from_slice(eol);
+        return Some((closed, QuoteRepair::Closed));
+    }
+
+    // b) das öffnende Anführungszeichen ist Teil des Werts
+    let open = parsed.fields.last()?;
+    let rest = &content[open.start + 1..];
+    let rest_parsed = parse(rest, delimiter);
+    let first = rest_parsed.fields[0];
+    if !rest_parsed.complete || first.quoted {
+        return None;
+    }
+    let mut fixed = content[..open.start].to_vec();
+    fixed.extend_from_slice(b"\"\"\""); // Feld öffnen + maskiertes "
+    for &b in &rest[first.start..first.end] {
+        if b == b'"' {
+            fixed.push(b'"');
+        }
+        fixed.push(b);
+    }
+    fixed.push(b'"');
+    fixed.extend_from_slice(&rest[first.end..]);
+    if !fits(&fixed) {
+        return None;
+    }
+    fixed.extend_from_slice(eol);
+    Some((fixed, QuoteRepair::Literal))
+}
+
+/// Füllt fehlende Felder am Zeilenende mit leeren Feldern auf.
+/// `None`, wenn die Zeile nicht zu wenige Felder hat.
+pub fn fill_fields(raw: &[u8], parsed: &Parsed, delimiter: u8, expected: usize) -> Option<Vec<u8>> {
+    let missing = expected
+        .checked_sub(parsed.fields.len())
+        .filter(|&n| n > 0)?;
+    let content = strip_eol(raw);
+    let mut fixed = Vec::with_capacity(raw.len() + missing);
+    fixed.extend_from_slice(content);
+    fixed.extend(std::iter::repeat_n(delimiter, missing));
+    fixed.extend_from_slice(&raw[content.len()..]);
+    Some(fixed)
 }
 
 /// Entfernt leere Felder (auch `""`) am Zeilenende, solange die Zeile mehr
@@ -435,5 +720,113 @@ mod tests {
         assert!(parse_fixes("bla").is_err());
         let all = combine(&[parse_fixes("eol").unwrap(), parse_fixes("header").unwrap()]);
         assert!(all.eol && all.header && !all.trailing && !all.quotes);
+    }
+
+    #[test]
+    fn foreign_lines_in_mixed_files() {
+        // Windows-1252 in einer UTF-8-Datei
+        let f = foreign_encoding(UTF_8, b"1;M\xfcller\n").unwrap();
+        assert_eq!(f.line_encoding, WINDOWS_1252);
+        assert_eq!(f.converted.as_deref(), Some("1;Müller\n".as_bytes()));
+        assert_eq!(foreign_encoding(UTF_8, "1;Müller\n".as_bytes()), None);
+
+        // UTF-8 in einer Windows-1252-Datei
+        let f = foreign_encoding(WINDOWS_1252, "1;Müller\n".as_bytes()).unwrap();
+        assert_eq!(f.line_encoding, UTF_8);
+        assert_eq!(f.converted.as_deref(), Some(&b"1;M\xfcller\n"[..]));
+        assert_eq!(foreign_encoding(WINDOWS_1252, b"1;M\xfcller\n"), None);
+        assert_eq!(foreign_encoding(WINDOWS_1252, b"1;Meier\n"), None);
+        // nicht in Windows-1252 darstellbar
+        let f = foreign_encoding(WINDOWS_1252, "1;Łódź\n".as_bytes()).unwrap();
+        assert_eq!(f.converted, None);
+        // andere Kodierungen werden nicht angefasst
+        assert_eq!(foreign_encoding(encoding_rs::ISO_8859_2, b"1;\xb3\n"), None);
+    }
+
+    fn cr(s: &str) -> Option<String> {
+        let p = parse(strip_eol(s.as_bytes()), b';');
+        replace_lone_cr(s.as_bytes(), &p).map(|v| String::from_utf8(v).unwrap())
+    }
+
+    #[test]
+    fn lone_cr_is_cleaned() {
+        assert!(has_lone_cr(b"a\rb"));
+        assert!(!has_lone_cr(b"a\r\nb"));
+        // im maskierten Feld: Zeilenumbruch; sonst Leerzeichen bzw. entfernt
+        assert_eq!(cr("1;\"a\rb\";c\r\n").as_deref(), Some("1;\"a\nb\";c\r\n"));
+        assert_eq!(cr("1;a\rb;c\n").as_deref(), Some("1;a b;c\n"));
+        assert_eq!(cr("1;a \rb;\rc\r;d\n").as_deref(), Some("1;a b;c;d\n"));
+        assert_eq!(cr("1;a;b\r\n"), None);
+    }
+
+    fn join(first: &str, next: &[&str], expected: usize) -> Join {
+        let p = parse(strip_eol(first.as_bytes()), b';');
+        let next: Vec<&[u8]> = next.iter().map(|s| s.as_bytes()).collect();
+        join_lines(first.as_bytes(), &p, &next, b';', expected)
+    }
+
+    #[test]
+    fn wrapped_lines_are_joined() {
+        assert_eq!(
+            join("4;Text mit\n", &["Umbruch;5\n"], 3),
+            Join::Done(b"4;\"Text mit\nUmbruch\";5\n".to_vec(), 1)
+        );
+        // über drei Zeilen, Anführungszeichen im Text werden verdoppelt
+        assert_eq!(
+            join("4;a\r\n", &["5\" Zoll\r\n", "c;5\r\n"], 3),
+            Join::Done(b"4;\"a\r\n5\"\" Zoll\r\nc\";5\r\n".to_vec(), 1)
+        );
+        assert_eq!(join("4;a\n", &[], 3), Join::NeedMore);
+        assert_eq!(join("4;a\n", &["b\n"], 3), Join::NeedMore);
+    }
+
+    #[test]
+    fn unclear_joins_are_refused() {
+        // zu viele Felder nach dem Zusammenführen
+        assert_eq!(join("4;a\n", &["b;5;6\n"], 3), Join::Impossible);
+        // leere Folgezeile, maskierte Teile
+        assert_eq!(join("4;a\n", &["\n"], 3), Join::Impossible);
+        assert_eq!(join("4;\"a\"\n", &["b;5\n"], 3), Join::Impossible);
+        assert_eq!(join("4;a\n", &["\"b\";5\n"], 3), Join::Impossible);
+        // Zeile hat schon genug Felder
+        assert_eq!(join("4;a;5\n", &["b\n"], 3), Join::Impossible);
+    }
+
+    fn unclosed(s: &str, expected: usize) -> Option<(String, QuoteRepair)> {
+        repair_unclosed(s.as_bytes(), b';', expected)
+            .map(|(v, r)| (String::from_utf8(v).unwrap(), r))
+    }
+
+    #[test]
+    fn unclosed_quotes_are_repaired_where_field_count_fits() {
+        // schließen am Zeilenende
+        assert_eq!(
+            unclosed("5;\"offen;8\n", 2),
+            Some(("5;\"offen;8\"\n".into(), QuoteRepair::Closed))
+        );
+        // als Zeichen behandeln
+        assert_eq!(
+            unclosed("5;\"offen;8\r\n", 3),
+            Some(("5;\"\"\"offen\";8\r\n".into(), QuoteRepair::Literal))
+        );
+        assert_eq!(
+            unclosed("5;\"12 Zoll;8", 3),
+            Some(("5;\"\"\"12 Zoll\";8".into(), QuoteRepair::Literal))
+        );
+        // passt in keiner Variante, oder ist gar nicht offen
+        assert_eq!(unclosed("5;\"offen;8\n", 4), None);
+        assert_eq!(unclosed("5;\"zu\";8\n", 3), None);
+    }
+
+    #[test]
+    fn missing_fields_are_filled() {
+        let fill = |s: &str, n| {
+            let p = parse(strip_eol(s.as_bytes()), b';');
+            fill_fields(s.as_bytes(), &p, b';', n).map(|v| String::from_utf8(v).unwrap())
+        };
+        assert_eq!(fill("1;a\r\n", 4).as_deref(), Some("1;a;;\r\n"));
+        assert_eq!(fill("1", 2).as_deref(), Some("1;"));
+        assert_eq!(fill("1;a;b\n", 3), None);
+        assert_eq!(fill("1;a;b;c\n", 3), None);
     }
 }

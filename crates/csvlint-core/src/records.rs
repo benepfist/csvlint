@@ -148,6 +148,19 @@ impl<R: BufRead> RecordReader<R> {
         Ok(Some((self.line, buf)))
     }
 
+    /// Nächste physische Zeile, z.B. um eine umgebrochene Zeile anzuhängen.
+    pub fn next_physical_line(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
+        self.next_line()
+    }
+
+    /// Legt mit [`Self::next_physical_line`] gelesene Zeilen zurück; sie werden
+    /// danach in derselben Reihenfolge erneut geliefert.
+    pub fn unread_lines(&mut self, lines: Vec<(u64, Vec<u8>)>) {
+        for l in lines.into_iter().rev() {
+            self.pushback.push_front(l);
+        }
+    }
+
     pub fn next_item(&mut self) -> io::Result<Option<Item>> {
         self.last_had_bom = false;
         let Some((line, mut first)) = self.next_line()? else {

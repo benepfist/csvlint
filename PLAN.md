@@ -23,7 +23,7 @@ csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <K
 | `--no-header` | erste Zeile ist keine Kopfzeile |
 | `--type-check` | Spaltentypen aus den Daten erkennen und prüfen (opt-in) |
 | `-c`, `--column-type` | Spaltentyp vorgeben, z.B. `Betrag=zahl` (mehrfach oder kommagetrennt) |
-| `-f`, `--fix` | automatische Korrekturen (opt-in): `trailing`, `quotes`, `eol`, `header`, `all`; siehe „Automatische Korrekturen“ |
+| `-f`, `--fix` | automatische Korrekturen (opt-in): `trailing`, `quotes`, `eol`, `header`, `encoding`, `join`, `cr`, `unclosed`, `fill`, `all`; siehe „Automatische Korrekturen“ |
 | `--max-record-lines` | max. physische Zeilen eines Datensatzes (Standard 100), siehe „Wiederaufsetzen“ |
 
 Alle langen Optionen funktionieren auch mit einem Bindestrich (`-out`, `-report`,
@@ -51,7 +51,8 @@ crates/
                            Wiederaufsetzen, Zeilenenden zählen, BOM am Zeilenanfang entfernen)
       types.rs             Spaltentypen: Vorgaben parsen, lernen (1. Durchlauf), Werte prüfen
       fix.rs               automatische Korrekturen (--fix): leere Felder am Ende, Anführungs-
-                           zeichen, Zeilenende am Dateiende, eindeutige Spaltennamen
+                           zeichen, Zeilenende am Dateiende, eindeutige Spaltennamen,
+                           gemischte Kodierung, umgebrochene Zeilen, einzelnes CR
       validator.rs         Prüfungen, Reparatur der Freitext-Spalte, Korrekturen (2. Durchlauf)
       output.rs            bereinigte Datei: Originalbytes oder umkodiert, LF, ohne BOM
       report.rs            Textbericht und Zusammenfassung
@@ -124,7 +125,12 @@ println!("{} fehlerhaft", outcome.summary.invalid);
 1. `--encoding` gesetzt → diese Kodierung. Eine BOM wird trotzdem erkannt und
    übersprungen, auch wenn sie zu einer anderen Kodierung gehört (Warnung).
 2. sonst: BOM (UTF-8, UTF-16LE/BE) → UTF-16 ohne BOM (Null-Byte-Muster) →
-   ganze Datei gültiges UTF-8 → sonst **Windows-1252** (Obermenge von Latin-1).
+   UTF-8, wenn die ganze Datei gültig ist **oder** die gültigen
+   UTF-8-Mehrbytezeichen die ungültigen Stellen überwiegen (gemischte Datei)
+   → sonst **Windows-1252** (Obermenge von Latin-1).
+3. Gemischte Dateien: Zeilen in der jeweils anderen Kodierung (Windows-1252 in
+   UTF-8 = ungültige Zeichen, UTF-8 in Windows-1252 = gültiges UTF-8 mit
+   Nicht-ASCII) sind Fehler; `--fix encoding` wandelt sie um.
 
 ASCII-kompatible Kodierungen werden byteweise verarbeitet. Andere (UTF-16 …)
 werden beim Lesen nach UTF-8 umkodiert und für `--out` zurückkodiert.
@@ -141,7 +147,8 @@ Nicht darstellbare Zeichen → Zeile wird als Fehler gemeldet und nicht geschrie
 | Feldanzahl weicht von der Kopfzeile ab | Fehler | nein |
 | ungültige Zeichen für die Kodierung | Fehler | nein |
 | `"` im maskierten Feld nicht verdoppelt (`"er sagte "nein""`) | Fehler | nein |
-| Anführungszeichen nicht geschlossen | Fehler | nein |
+| Anführungszeichen nicht geschlossen | Fehler | nein; mit `--fix unclosed` repariert (Warnung) |
+| zu wenige Felder | Fehler | nein; mit `--fix fill` aufgefüllt (Warnung) |
 | zu viele Felder, mit `--text-column` repariert | Warnung | ja, repariert |
 | zu viele Felder, Reparatur passt nicht zu den Spaltentypen | Fehler | nein |
 | Wert passt nicht zum Spaltentyp | Warnung | ja |
@@ -152,6 +159,9 @@ Nicht darstellbare Zeichen → Zeile wird als Fehler gemeldet und nicht geschrie
 | letzte Zeile ohne Zeilenende | Hinweis | ja; mit `--fix eol` mit LF |
 | leerer/doppelter Spaltenname in der Kopfzeile | Hinweis | ja; mit `--fix header` umbenannt |
 | mit `--fix trailing` / `--fix quotes` korrigiert | Warnung | ja, korrigiert |
+| Zeile in anderer Kodierung (gemischte Datei) | Fehler | nein; mit `--fix encoding` umgewandelt (Warnung) |
+| umgebrochene Zeile | Fehler | nein; mit `--fix join` zusammengeführt (Warnung) |
+| einzelnes `\r` mitten in der Zeile (LF/CRLF-Dateien) | Hinweis | ja; mit `--fix cr` bereinigt |
 
 ### Nicht maskierte Trennzeichen in Freitext
 Ohne `--text-column`: Zeilen mit zu vielen Feldern werden mit dem Hinweis auf ein
@@ -182,6 +192,25 @@ betroffene Stelle, der Bericht zeigt die Originalzeile.
 - `header`: leere Namen → `Spalte_N`, doppelte (Groß-/Kleinschreibung egal) →
   `Name_2`, `Name_3` …, ohne Kollision mit vorhandenen Namen. Die neuen Namen
   gelten für `--text-column`/`--column-type`. Ohne `--fix header` ein Hinweis.
+- `encoding`: nur UTF-8 ↔ Windows-1252. Windows-1252-Zeilen in UTF-8 werden
+  immer umgewandelt; UTF-8-Zeilen in Windows-1252 nur, wenn alle Zeichen
+  darstellbar sind. Gilt auch für die Kopfzeile (`header_repaired`).
+- `join`: Bei zu wenigen Feldern werden Folgezeilen (über
+  `RecordReader::next_physical_line`) angehängt, bis die Feldanzahl genau
+  passt (`MAX_JOIN_LINES` = 10). Letztes Feld der ersten Zeile bis erstes Feld
+  der letzten Zeile wird ein maskiertes Feld. Keine Teile maskiert, keine
+  leere oder ungültig kodierte Folgezeile, mit Typprüfung alle Typen passend –
+  sonst werden die Zeilen zurückgelegt (`unread_lines`) und normal geprüft.
+- `cr`: einzelnes `\r` (nicht vor `\n`) im maskierten Feld → `\n`, sonst
+  Leerzeichen bzw. entfernt am Feldrand/neben Leerzeichen. Ohne `--fix cr`
+  ein Hinweis. Nicht bei CR-Dateien (dort ist `\r` das Zeilenende).
+- `unclosed`: für `Item::Unclosed` (nur erste Zeile, Rest wird wie bisher neu
+  gelesen). a) `"` am Zeilenende anhängen, b) öffnendes `"` als Zeichen:
+  Feld neu maskiert (`"""offen"`). Übernommen wird die erste Variante mit
+  fehlerfreier Zerlegung und genau der erwarteten Feldanzahl. Nicht für die
+  Kopfzeile und nicht vor der ersten Zeile, die die Feldanzahl festlegt.
+- `fill`: fehlende Felder als leere Felder am Zeilenende anhängen; läuft nach
+  `join`. Leere Werte passen zu jedem Spaltentyp.
 - Korrigierte Datensätze zählen als „repariert“ (Warnung, Exit-Code 1);
   Korrekturen werden nur gemeldet, wenn der Datensatz übernommen wird.
 
@@ -229,8 +258,8 @@ die Zahlen erst nach dem Durchlauf feststehen. Die Zusammenfassung zeigt
 zwar auch innerhalb mehrzeiliger maskierter Felder (wie `dos2unix`).
 
 CR-Dateien: Enthält die Stichprobe kein `\n`, aber `\r`, werden physische
-Zeilen an `\r` getrennt. Sonst bleibt ein einzelnes `\r` mitten in einer Zeile
-normaler Inhalt.
+Zeilen an `\r` getrennt. Sonst ist ein einzelnes `\r` mitten in einer Zeile ein
+Hinweis (`--fix cr` bereinigt es); im Bericht erscheint es als `␍`.
 
 ### Byte-Order-Mark (BOM)
 - **Am Dateianfang:** wird erkannt (UTF-8, UTF-16LE/BE), beim Lesen übersprungen
@@ -317,6 +346,10 @@ git push origin main v0.2.0
 7b. **Automatische Korrekturen** ✅ – `--fix trailing|quotes|eol|header|all`,
    Hinweise auf fehlendes Zeilenende und leere/doppelte Spaltennamen;
    in der GUI als Kontrollkästchen
+7c. **Weitere Korrekturen** ✅ – gemischte Kodierung (Erkennung nach Mehrheit,
+   `--fix encoding`), umgebrochene Zeilen (`--fix join`), einzelnes CR
+   (`--fix cr`), offene Anführungszeichen (`--fix unclosed`), fehlende Felder
+   (`--fix fill`)
 8. **GUI-Ausbau (optional)** – Tastaturkürzel, freie Eingabe von Trennzeichen,
    Einstellungen merken, zuletzt geöffnete Dateien, Vorschau der Datei
 
@@ -350,8 +383,13 @@ git push origin main v0.2.0
   und nicht als Fehler gemeldet.
 - Shift_JIS u.ä. werden byteweise verarbeitet; `|` als Trennzeichen kann dort
   im zweiten Byte eines Zeichens vorkommen.
-- Bei LF/CRLF-Dateien bleibt ein einzelnes `\r` mitten in einer Zeile unverändert
-  und wird nicht gemeldet.
+- `--fix join` erkennt keinen Umbruch in der letzten Spalte (die erste Teilzeile
+  hat dann schon genug Felder). Fehlen in zwei aufeinanderfolgenden Zeilen
+  wirklich Felder, kann `join` sie fälschlich zusammenführen; mit Typprüfung
+  ist das unwahrscheinlicher.
+- Gemischte Kodierung nur für UTF-8 ↔ Windows-1252. Eine Windows-1252-Datei,
+  die zufällig gültige UTF-8-Folgen enthält (z.B. `Ã¤`), meldet diese Zeilen
+  als UTF-8.
 - UTF-16-Ausgabe ohne BOM: Programme ohne Erkennung (z.B. Excel) lesen sie evtl.
   nicht richtig; csvlint selbst erkennt UTF-16 auch ohne BOM.
 - GUI: Trennzeichen und Kodierungen nur aus den angebotenen Listen; seltene

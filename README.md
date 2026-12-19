@@ -139,7 +139,7 @@ Spaltentypen:
 | `-t`, `--text-column <SPALTE>` | Freitext-Spalte (Name oder Nummer ab 1) für die Reparatur nicht maskierter Trennzeichen |
 | `--type-check` | Spaltentypen aus den Daten erkennen und prüfen |
 | `-c`, `--column-type <SPALTE=TYP>` | Spaltentyp vorgeben: `text`, `ganzzahl`, `zahl`, `datum`. Mehrfach oder kommagetrennt |
-| `-f`, `--fix <KORREKTUR>` | automatische Korrekturen: `trailing`, `quotes`, `eol`, `header` oder `all`. Mehrfach oder kommagetrennt, siehe [Automatische Korrekturen](#automatische-korrekturen) |
+| `-f`, `--fix <KORREKTUR>` | automatische Korrekturen: `trailing`, `quotes`, `eol`, `header`, `encoding`, `join`, `cr`, `unclosed`, `fill` oder `all`. Mehrfach oder kommagetrennt, siehe [Automatische Korrekturen](#automatische-korrekturen) |
 | `--no-header` | die erste Zeile ist keine Kopfzeile |
 | `--max-record-lines <N>` | max. Zeilen eines mehrzeiligen Felds, bevor ein offenes `"` als Fehler gilt (Standard 100) |
 | `-h`, `--help` / `-V`, `--version` | Hilfe / Version |
@@ -166,8 +166,11 @@ csvlint import.csv -out import_sauber.csv -report pruefung.txt || echo "Bitte pr
 | `"` im maskierten Feld nicht verdoppelt, z.B. `"er sagte "nein""` | Fehler | nein |
 | … mit `--fix quotes` maskiert | Warnung | ja, korrigiert |
 | zu viele Felder, nur leere am Zeilenende, mit `--fix trailing` entfernt | Warnung | ja, korrigiert |
-| Anführungszeichen nicht geschlossen | Fehler | nein |
+| Anführungszeichen nicht geschlossen | Fehler | nein; mit `--fix unclosed` repariert |
 | ungültige Zeichen für die Kodierung | Fehler | nein |
+| Zeile in anderer Kodierung (gemischte Datei UTF-8/Windows-1252) | Fehler | nein; mit `--fix encoding` umgewandelt |
+| zu wenige Felder, Zeile umgebrochen | Fehler | nein; mit `--fix join` zusammengeführt |
+| zu wenige Felder | Fehler | nein; mit `--fix fill` leer aufgefüllt |
 | Zeichen in `--out-encoding` nicht darstellbar | Fehler | nein |
 | zu viele Felder, über `--text-column` repariert | Warnung | ja, repariert |
 | zu viele Felder, Reparatur passt nicht zu den Spaltentypen | Fehler | nein |
@@ -178,6 +181,7 @@ csvlint import.csv -out import_sauber.csv -report pruefung.txt || echo "Bitte pr
 | BOM am Anfang einer späteren Zeile (z.B. aneinandergehängte Dateien) | Hinweis | ja, BOM entfernt |
 | letzte Zeile ohne Zeilenende | Hinweis | ja; mit `--fix eol` mit LF |
 | leerer oder doppelter Spaltenname in der Kopfzeile | Hinweis | ja; mit `--fix header` umbenannt |
+| einzelnes CR (`\r`) mitten in der Zeile | Hinweis | ja; mit `--fix cr` bereinigt |
 
 Ein nicht geschlossenes Anführungszeichen verschluckt nicht den Rest der Datei:
 Gemeldet wird nur die betroffene Zeile, die Prüfung setzt in der nächsten Zeile
@@ -187,8 +191,9 @@ wieder auf.
 
 ### Automatische Erkennung
 
-- **Kodierung:** BOM → UTF-16 ohne BOM → gültiges UTF-8 (ganze Datei) → sonst
-  Windows-1252 (deckt Latin-1 ab). Mit `-e` vorgeben, wenn die Erkennung danebenliegt.
+- **Kodierung:** BOM → UTF-16 ohne BOM → UTF-8, wenn die ganze Datei gültig ist
+  oder gültige UTF-8-Zeichen überwiegen (gemischte Datei) → sonst Windows-1252
+  (deckt Latin-1 ab). Mit `-e` vorgeben, wenn die Erkennung danebenliegt.
 - **Trennzeichen:** `,` `;` TAB `|` `~` – gewählt wird das Zeichen, das in den ersten
   Zeilen am gleichmäßigsten vorkommt; Zeichen in Anführungszeichen zählen nicht.
 - **Zeilenenden:** LF, CRLF und CR (klassisches Mac OS) werden erkannt.
@@ -238,6 +243,11 @@ Korrektur aktiv.
 | `quotes` – nicht verdoppelte `"` im maskierten Feld verdoppeln | `"er sagte "nein""` | `"er sagte ""nein"""` |
 | `eol` – fehlendes Zeilenende am Dateiende ergänzen | `3;c` (Dateiende) | `3;c` + LF |
 | `header` – leere und doppelte Spaltennamen eindeutig machen | `id;;Name;name` | `id;Spalte_2;Name;name_2` |
+| `encoding` – Zeile in anderer Kodierung umwandeln | `M\xfcller` in UTF-8-Datei | `Müller` (UTF-8) |
+| `join` – umgebrochene Zeile zusammenführen | `4;Text mit` / `Umbruch;5` | `4;"Text mit⏎Umbruch";5` |
+| `cr` – einzelnes CR mitten in der Zeile bereinigen | `1;a␍b` | `1;a b` |
+| `unclosed` – nicht geschlossenes Anführungszeichen reparieren | `5;"offen;8` | `5;"""offen";8` |
+| `fill` – fehlende Felder am Zeilenende leer auffüllen | `2;Huber` | `2;Huber;` |
 
 - `trailing` entfernt nur leere Felder (auch `""`) und nur so viele, wie die
   Zeile zu viel hat. Bleiben danach noch zu viele Felder, kann `--text-column`
@@ -249,6 +259,27 @@ Korrektur aktiv.
 - Der Bericht zeigt immer die **Originalzeile**; geändert wird nur die
   betroffene Stelle, der Rest bleibt byte-genau.
 - Die neuen Spaltennamen gelten auch für `-t` und `-c`.
+- `encoding` gilt für Dateien, die UTF-8 und Windows-1252 mischen: Die
+  überwiegende Kodierung bestimmt die Datei, Zeilen in der anderen werden
+  umgewandelt. Zeichen, die in der Zielkodierung fehlen (z.B. `Ł` in
+  Windows-1252), bleiben ein Fehler.
+- `join` hängt Folgezeilen an, bis die Feldanzahl genau passt (höchstens 10);
+  das zusammengeführte Feld wird maskiert, der Zeilenumbruch bleibt darin
+  erhalten. Mit Typprüfung nur, wenn danach alle Typen passen. Ein Umbruch in
+  der **letzten** Spalte ist so nicht erkennbar, weil die erste Teilzeile
+  schon genug Felder hat.
+- `cr`: In maskierten Feldern wird das CR zum Zeilenumbruch, sonst zum
+  Leerzeichen; am Feldrand oder neben einem Leerzeichen entfällt es. Im
+  Bericht erscheint es als `␍`.
+- `unclosed` schließt das Feld am Zeilenende oder übernimmt das öffnende `"`
+  als Zeichen in den Wert – je nachdem, wobei die Zeile danach genau die
+  erwartete Feldanzahl hat (Schließen hat Vorrang). Passt keine Variante,
+  bleibt die Zeile ein Fehler. Zwei offene Anführungszeichen in verschiedenen
+  Zeilen bilden zusammen ein mehrzeiliges Feld (RFC 4180) und gelten nicht
+  als offen.
+- `fill` ergänzt leere Felder am Zeilenende. Mit `join` zusammen wird zuerst
+  versucht, eine umgebrochene Zeile zusammenzuführen. `fill` macht den
+  Datensatz formal gültig, die Werte fehlen aber weiterhin.
 
 ### Spaltentypen
 

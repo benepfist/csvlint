@@ -6,10 +6,10 @@ use std::fmt;
 use std::io::{BufRead, Write};
 
 use anyhow::{Context, Result, bail};
-use encoding_rs::Encoding;
+use encoding_rs::{Encoding, UTF_8};
 
 use crate::encoding::{decode_lossy, decode_strict};
-use crate::fix::{self, Fixes, NameProblem};
+use crate::fix::{self, Fixes, Join, NameProblem, QuoteRepair};
 use crate::output::OutWriter;
 use crate::parse::{Parsed, parse, strip_eol};
 use crate::records::{EolStats, Item, RecordReader};
@@ -33,6 +33,9 @@ pub struct Config {
     pub file_bom: Option<FileBom>,
     /// Eingeschaltete automatische Korrekturen (`--fix`).
     pub fixes: Fixes,
+    /// Die Datei trennt Zeilen mit `\r` (klassisches Mac OS); ein einzelnes
+    /// `\r` ist dann Zeilenende und kein Befund.
+    pub cr_line_breaks: bool,
 }
 
 /// BOM am Dateianfang.
@@ -123,6 +126,27 @@ pub enum IssueKind {
         problem: NameProblem,
         renamed: Option<String>,
     },
+    /// Zeile liegt in einer anderen Kodierung vor als die Datei (gemischte
+    /// Datei), z.B. UTF-8 in einer Windows-1252-Datei.
+    ForeignEncoding {
+        line_encoding: &'static str,
+        file_encoding: &'static str,
+        /// in der Kodierung der Datei darstellbar (`--fix encoding` möglich)
+        convertible: bool,
+    },
+    /// Zeile aus einer anderen Kodierung umgewandelt (`--fix encoding`).
+    EncodingConverted {
+        from: &'static str,
+        to: &'static str,
+    },
+    /// Umgebrochene Zeilen zusammengeführt (`--fix join`).
+    LinesJoined { column: String, lines: usize },
+    /// Einzelnes CR (`\r`) mitten in der Zeile; `fixed` mit `--fix cr`.
+    LoneCr { fixed: bool },
+    /// Nicht geschlossenes Anführungszeichen repariert (`--fix unclosed`).
+    UnclosedQuoteRepaired { how: QuoteRepair },
+    /// Fehlende Felder am Zeilenende leer ergänzt (`--fix fill`).
+    FieldsFilled { added: usize },
 }
 
 impl IssueKind {
@@ -134,11 +158,16 @@ impl IssueKind {
             | IssueKind::FileBom(_)
             | IssueKind::StrayBom
             | IssueKind::FinalLineBreak { .. }
-            | IssueKind::ColumnName { .. } => Severity::Info,
+            | IssueKind::ColumnName { .. }
+            | IssueKind::LoneCr { .. } => Severity::Info,
             // korrigierte Datensätze: Zeile bleibt, Exit-Code 1 wie bei --text-column
             IssueKind::Repaired { .. }
             | IssueKind::TrailingFieldsRemoved { .. }
             | IssueKind::QuotesEscaped
+            | IssueKind::EncodingConverted { .. }
+            | IssueKind::LinesJoined { .. }
+            | IssueKind::UnclosedQuoteRepaired { .. }
+            | IssueKind::FieldsFilled { .. }
             | IssueKind::TypeMismatch { .. } => Severity::Warning,
             _ => Severity::Error,
         }
@@ -154,18 +183,76 @@ impl fmt::Display for IssueKind {
                 "erwartet {expected} Felder, gefunden {found} \
                  (evtl. nicht maskiertes Trennzeichen in einem Textfeld, siehe --text-column)"
             ),
-            IssueKind::FieldCount { expected, found } => {
-                write!(f, "erwartet {expected} Felder, gefunden {found}")
-            }
+            IssueKind::FieldCount { expected, found } => write!(
+                f,
+                "erwartet {expected} Felder, gefunden {found} (Korrektur: --fix fill)"
+            ),
+            IssueKind::InvalidEncoding { encoding } if *encoding == "UTF-8" => write!(
+                f,
+                "ungültige Zeichen für Kodierung UTF-8, Zeile vermutlich windows-1252 \
+                 (Korrektur: --fix encoding)"
+            ),
             IssueKind::InvalidEncoding { encoding } => {
                 write!(f, "ungültige Zeichen für Kodierung {encoding}")
+            }
+            IssueKind::ForeignEncoding {
+                line_encoding,
+                file_encoding,
+                convertible,
+            } => {
+                write!(
+                    f,
+                    "Zeile ist vermutlich {line_encoding}-kodiert, die Datei wird als \
+                     {file_encoding} gelesen"
+                )?;
+                if *convertible {
+                    write!(f, " (Korrektur: --fix encoding)")
+                } else {
+                    write!(f, "; Zeichen in {file_encoding} nicht darstellbar")
+                }
+            }
+            IssueKind::EncodingConverted { from, to } => {
+                write!(f, "Zeile war {from}-kodiert; nach {to} umgewandelt")
+            }
+            IssueKind::LinesJoined { column, lines } => write!(
+                f,
+                "Zeilenumbruch in Spalte {column}: {lines} Zeilen zusammengeführt"
+            ),
+            IssueKind::LoneCr { fixed: false } => write!(
+                f,
+                "einzelnes CR-Zeichen (\\r) mitten in der Zeile (Korrektur: --fix cr)"
+            ),
+            IssueKind::LoneCr { fixed: true } => {
+                write!(
+                    f,
+                    "einzelnes CR-Zeichen (\\r) mitten in der Zeile bereinigt"
+                )
             }
             IssueKind::MalformedQuote { field } => write!(
                 f,
                 "Anführungszeichen in Feld {} nicht korrekt maskiert",
                 field + 1
             ),
-            IssueKind::UnclosedQuote => write!(f, "Anführungszeichen wird nicht geschlossen"),
+            IssueKind::UnclosedQuote => write!(
+                f,
+                "Anführungszeichen wird nicht geschlossen (Korrektur: --fix unclosed)"
+            ),
+            IssueKind::UnclosedQuoteRepaired {
+                how: QuoteRepair::Closed,
+            } => write!(
+                f,
+                "Anführungszeichen wird nicht geschlossen; am Zeilenende geschlossen"
+            ),
+            IssueKind::UnclosedQuoteRepaired {
+                how: QuoteRepair::Literal,
+            } => write!(
+                f,
+                "Anführungszeichen wird nicht geschlossen; als Zeichen in den Wert übernommen"
+            ),
+            IssueKind::FieldsFilled { added: 1 } => write!(f, "fehlendes Feld leer ergänzt"),
+            IssueKind::FieldsFilled { added } => {
+                write!(f, "{added} fehlende Felder leer ergänzt")
+            }
             IssueKind::Repaired { column, merged } => write!(
                 f,
                 "nicht maskiertes Trennzeichen in Spalte {column}: {merged} Felder zusammengeführt"
@@ -284,6 +371,8 @@ pub struct Summary {
     pub type_warnings: u64,
     pub empty_lines: u64,
     pub header_errors: u64,
+    /// Kopfzeile korrigiert (z.B. umkodiert, `--fix encoding`)
+    pub header_repaired: u64,
     /// Zeilenenden der Datei
     pub eol: EolStats,
     /// BOM am Dateianfang (0/1)
@@ -301,6 +390,7 @@ impl Summary {
             && self.repaired == 0
             && self.type_warnings == 0
             && self.header_errors == 0
+            && self.header_repaired == 0
     }
 }
 
@@ -379,6 +469,9 @@ impl Schema {
     }
 }
 
+/// Höchstzahl der Folgezeilen, die `--fix join` an eine Zeile anhängt.
+const MAX_JOIN_LINES: usize = 10;
+
 /// Validiert alle Datensätze aus `records`.
 ///
 /// Jeder Befund wird an `on_issue` übergeben. Ist `out` gesetzt, werden die
@@ -414,6 +507,10 @@ pub fn validate<R: BufRead, W: Write>(
             summary.stray_boms += 1;
             report(item.line(), IssueKind::StrayBom, b"")?;
         }
+        // Zeile mit nicht geschlossenem Anführungszeichen, per `--fix unclosed`
+        // repariert: Originalzeile für den Bericht
+        let mut unclosed_orig: Option<Vec<u8>> = None;
+        let mut pre_fix: Option<IssueKind> = None;
         let (line, raw, parsed) = match item {
             Item::Empty { line } => {
                 summary.empty_lines += 1;
@@ -421,14 +518,26 @@ pub fn validate<R: BufRead, W: Write>(
                 continue;
             }
             Item::Unclosed { line, raw } => {
-                if std::mem::take(&mut header_pending) {
-                    summary.header_errors += 1;
+                // Reparatur nur bei Datensätzen mit bekannter Feldanzahl
+                let fixed = schema
+                    .as_ref()
+                    .filter(|_| config.fixes.unclosed && !header_pending)
+                    .and_then(|s| fix::repair_unclosed(&raw, config.delimiter, s.expected));
+                if let Some((fixed, how)) = fixed {
+                    let parsed = parse(strip_eol(&fixed), config.delimiter);
+                    pre_fix = Some(IssueKind::UnclosedQuoteRepaired { how });
+                    unclosed_orig = Some(raw);
+                    (line, fixed, parsed)
                 } else {
-                    summary.records += 1;
-                    summary.invalid += 1;
+                    if std::mem::take(&mut header_pending) {
+                        summary.header_errors += 1;
+                    } else {
+                        summary.records += 1;
+                        summary.invalid += 1;
+                    }
+                    report(line, IssueKind::UnclosedQuote, &raw)?;
+                    continue;
                 }
-                report(line, IssueKind::UnclosedQuote, &raw)?;
-                continue;
             }
             Item::Record { line, raw, parsed } => (line, raw, parsed),
         };
@@ -446,32 +555,69 @@ pub fn validate<R: BufRead, W: Write>(
                 .map(|&field| IssueKind::MalformedQuote { field }),
         );
 
+        // Automatische Korrekturen (opt-in). `cur`/`cur_parsed` sind der ggf.
+        // korrigierte Datensatz; gemeldet wird immer die Originalzeile.
+        let mut cur: Cow<[u8]> = Cow::Borrowed(&raw);
+        let mut cur_parsed: Cow<Parsed> = Cow::Borrowed(&parsed);
+        let mut fixes: Vec<IssueKind> = pre_fix.into_iter().collect();
+
+        // Zeile in der anderen Kodierung einer gemischten Datei
+        if let Some(foreign) = fix::foreign_encoding(config.encoding, &raw) {
+            let from = foreign.line_encoding.name();
+            match foreign.converted {
+                Some(converted) if config.fixes.encoding => {
+                    errors.retain(|e| !matches!(e, IssueKind::InvalidEncoding { .. }));
+                    cur_parsed = Cow::Owned(parse(strip_eol(&converted), config.delimiter));
+                    cur = Cow::Owned(converted);
+                    fixes.push(IssueKind::EncodingConverted {
+                        from,
+                        to: config.encoding.name(),
+                    });
+                }
+                // UTF-8-Datei: schon als ungültige Zeichen gemeldet
+                _ if config.encoding == UTF_8 => {}
+                converted => errors.push(IssueKind::ForeignEncoding {
+                    line_encoding: from,
+                    file_encoding: config.encoding.name(),
+                    convertible: converted.is_some(),
+                }),
+            }
+        }
+
         if std::mem::take(&mut header_pending) {
             // Kopfzeile: legt Feldanzahl, Spaltennamen, Freitext-Spalte und Typen fest.
-            let content = strip_eol(&raw);
-            let mut names: Vec<String> = parsed
+            let content = strip_eol(&cur);
+            let mut names: Vec<String> = cur_parsed
                 .fields
                 .iter()
                 .map(|f| field_value(config.encoding, content, f).trim().to_string())
                 .collect();
             summary.header_errors += errors.len() as u64;
-            for kind in errors {
+            summary.header_repaired += (!fixes.is_empty()) as u64;
+            for kind in errors.into_iter().chain(fixes) {
                 report(line, kind, &raw)?;
             }
 
             // leere und doppelte Spaltennamen
             let problems = fix::name_problems(&names);
-            let mut header: Cow<[u8]> = Cow::Borrowed(&raw);
-            if config.fixes.header && !problems.is_empty() {
-                let renames: Vec<(usize, String)> =
-                    problems.iter().map(|(i, _, n)| (*i, n.clone())).collect();
-                if let Some(fixed) =
-                    fix::rename_header(&raw, &parsed, config.encoding, config.delimiter, &renames)
-                {
-                    header = Cow::Owned(fixed);
-                }
+            let mut renamed = false;
+            if config.fixes.header
+                && !problems.is_empty()
+                && let Some(fixed) = fix::rename_header(
+                    &cur,
+                    &cur_parsed,
+                    config.encoding,
+                    config.delimiter,
+                    &problems
+                        .iter()
+                        .map(|(i, _, n)| (*i, n.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            {
+                cur = Cow::Owned(fixed);
+                renamed = true;
             }
-            let renamed = matches!(header, Cow::Owned(_));
+            let header = cur;
             for (column, problem, new_name) in problems {
                 report(
                     line,
@@ -510,25 +656,103 @@ pub fn validate<R: BufRead, W: Write>(
         let mut repaired = None;
         let mut warnings = Vec::new();
 
-        // Automatische Korrekturen (opt-in) vor der Prüfung der Feldanzahl.
-        // `cur`/`cur_parsed` sind der ggf. korrigierte Datensatz; gemeldet wird
-        // immer die Originalzeile.
-        let mut cur: Cow<[u8]> = Cow::Borrowed(&raw);
-        let mut cur_parsed: Cow<Parsed> = Cow::Borrowed(&parsed);
-        let mut fixes = Vec::new();
-        let encoding_ok = !errors
-            .iter()
-            .any(|e| matches!(e, IssueKind::InvalidEncoding { .. }));
+        let encoding_ok = !errors.iter().any(|e| {
+            matches!(
+                e,
+                IssueKind::InvalidEncoding { .. } | IssueKind::ForeignEncoding { .. }
+            )
+        });
         if config.fixes.quotes
             && encoding_ok
-            && !parsed.quote_errors.is_empty()
-            && let Some(fixed) = fix::escape_quotes(&raw, config.delimiter)
+            && !cur_parsed.quote_errors.is_empty()
+            && let Some(fixed) = fix::escape_quotes(&cur, config.delimiter)
         {
             cur_parsed = Cow::Owned(parse(strip_eol(&fixed), config.delimiter));
             cur = Cow::Owned(fixed);
             errors.retain(|e| !matches!(e, IssueKind::MalformedQuote { .. }));
             fixes.push(IssueKind::QuotesEscaped);
         }
+
+        // einzelnes \r mitten in der Zeile
+        if !config.cr_line_breaks && fix::has_lone_cr(strip_eol(&cur)) {
+            match fix::replace_lone_cr(&cur, &cur_parsed).filter(|_| config.fixes.cr) {
+                Some(fixed) => {
+                    cur_parsed = Cow::Owned(parse(strip_eol(&fixed), config.delimiter));
+                    cur = Cow::Owned(fixed);
+                    fixes.push(IssueKind::LoneCr { fixed: true });
+                }
+                None => fixes.push(IssueKind::LoneCr { fixed: false }),
+            }
+        }
+
+        // umgebrochene Zeile: Folgezeilen anhängen, bis die Feldanzahl passt
+        let mut joined_orig: Option<Vec<u8>> = None;
+        if config.fixes.join && errors.is_empty() && cur_parsed.fields.len() < expected {
+            let mut taken: Vec<(u64, Vec<u8>)> = Vec::new();
+            loop {
+                let result = {
+                    let next: Vec<&[u8]> = taken.iter().map(|(_, l)| l.as_slice()).collect();
+                    fix::join_lines(&cur, &cur_parsed, &next, config.delimiter, expected)
+                };
+                match result {
+                    Join::NeedMore if taken.len() < MAX_JOIN_LINES => {
+                        let Some(next) = records
+                            .next_physical_line()
+                            .context("Eingabedatei konnte nicht gelesen werden")?
+                        else {
+                            break;
+                        };
+                        let valid = decode_strict(config.encoding, &next.1).is_some();
+                        taken.push(next);
+                        if !valid {
+                            break;
+                        }
+                    }
+                    Join::Done(fixed, col) => {
+                        // nur übernehmen, wenn danach alle Spaltentypen passen
+                        let reparsed = parse(strip_eol(&fixed), config.delimiter);
+                        if schema
+                            .type_mismatches(config.encoding, &fixed, &reparsed, Some(col))
+                            .is_empty()
+                        {
+                            let mut orig = raw.clone();
+                            for (_, l) in &taken {
+                                orig.extend_from_slice(l);
+                            }
+                            fixes.push(IssueKind::LinesJoined {
+                                column: schema.label(col),
+                                lines: taken.len() + 1,
+                            });
+                            joined_orig = Some(orig);
+                            cur_parsed = Cow::Owned(reparsed);
+                            cur = Cow::Owned(fixed);
+                            taken.clear();
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            // nicht verwendete Zeilen normal weiterverarbeiten
+            records.unread_lines(taken);
+        }
+        // fehlende Felder leer auffüllen (nach `join`, das genauer ist)
+        if config.fixes.fill
+            && errors.is_empty()
+            && let Some(fixed) = fix::fill_fields(&cur, &cur_parsed, config.delimiter, expected)
+        {
+            fixes.push(IssueKind::FieldsFilled {
+                added: expected - cur_parsed.fields.len(),
+            });
+            cur_parsed = Cow::Owned(parse(strip_eol(&fixed), config.delimiter));
+            cur = Cow::Owned(fixed);
+        }
+
+        let raw: &[u8] = joined_orig
+            .as_deref()
+            .or(unclosed_orig.as_deref())
+            .unwrap_or(&raw);
+
         if config.fixes.trailing
             && errors.is_empty()
             && cur_parsed.fields.len() > expected
@@ -591,7 +815,7 @@ pub fn validate<R: BufRead, W: Write>(
         if !errors.is_empty() {
             summary.invalid += 1;
             for kind in errors {
-                report(line, kind, &raw)?;
+                report(line, kind, raw)?;
             }
             continue;
         }
@@ -600,16 +824,17 @@ pub fn validate<R: BufRead, W: Write>(
             .iter()
             .any(|w| matches!(w, IssueKind::TypeMismatch { .. }));
         // Korrekturen erst melden, wenn der Datensatz übernommen wird
-        let is_repaired = repaired.is_some() || !fixes.is_empty();
+        let is_repaired =
+            repaired.is_some() || fixes.iter().any(|k| k.severity() == Severity::Warning);
         for kind in fixes.into_iter().chain(warnings) {
-            report(line, kind, &raw)?;
+            report(line, kind, raw)?;
         }
 
         let record = match repaired {
             Some(fixed) => Cow::Owned(fixed),
             None => cur,
         };
-        let record = add_final_eol(config, line, record, &raw, &mut report)?;
+        let record = add_final_eol(config, line, record, raw, &mut report)?;
         let mut failed = 0;
         write_out(&mut out, line, &record, &mut failed, &mut report)?;
         if failed > 0 {
@@ -757,7 +982,9 @@ fn resolve_column(option: &str, spec: &str, names: &[String], count: usize) -> R
 
 fn display(encoding: &'static Encoding, raw: &[u8]) -> String {
     let text = decode_lossy(encoding, strip_eol(raw));
-    text.replace("\r\n", "⏎").replace('\n', "⏎")
+    text.replace("\r\n", "⏎")
+        .replace('\n', "⏎")
+        .replace('\r', "␍")
 }
 
 #[cfg(test)]
@@ -802,6 +1029,7 @@ mod tests {
             column_types: Vec::new(),
             file_bom: None,
             fixes: Fixes::default(),
+            cr_line_breaks: false,
         }
     }
 
@@ -1401,5 +1629,282 @@ mod tests {
         assert_eq!(r.issues[0].kind.severity(), Severity::Info);
         // die neuen Namen sind für --text-column nutzbar
         assert_eq!(r.out, b"id;Spalte_2;ID_2\n1;x;\"y;z\"\n");
+    }
+
+    fn fix_only(fix: crate::fix::Fix) -> Fixes {
+        let mut f = Fixes::default();
+        f.set(fix, true);
+        f
+    }
+
+    #[test]
+    fn windows_1252_lines_in_utf8_file() {
+        let data = b"Name;Ort\nM\xfcller;K\xf6ln\nWei\xc3\x9f;Graz\n";
+        // ohne Korrektur: Fehler mit Hinweis, Zeile entfällt
+        let r = run_with(data, config()).unwrap();
+        assert_eq!(r.summary.invalid, 1);
+        assert!(r.issues[0].kind.to_string().contains("--fix encoding"));
+        assert_eq!(r.out, "Name;Ort\nWeiß;Graz\n".as_bytes());
+
+        let cfg = Config {
+            fixes: fix_only(crate::fix::Fix::Encoding),
+            ..config()
+        };
+        let r = run_with(data, cfg).unwrap();
+        assert_eq!(
+            kinds(&r),
+            [(
+                2,
+                IssueKind::EncodingConverted {
+                    from: "windows-1252",
+                    to: "UTF-8"
+                }
+            )]
+        );
+        assert_eq!(r.summary.repaired, 1);
+        assert_eq!(r.out, "Name;Ort\nMüller;Köln\nWeiß;Graz\n".as_bytes());
+    }
+
+    #[test]
+    fn utf8_lines_in_windows_1252_file() {
+        let mut data = b"Gr\xf6\xdfe;Ort\n1;K\xf6ln\n".to_vec();
+        data.extend_from_slice("2;Düsseldorf\n3;Łódź\n".as_bytes());
+        let cfg = Config {
+            encoding: WINDOWS_1252,
+            ..config()
+        };
+        let r = run_with(&data, cfg.clone()).unwrap();
+        assert_eq!(r.summary.invalid, 2);
+        assert_eq!(
+            r.issues[0].kind,
+            IssueKind::ForeignEncoding {
+                line_encoding: "UTF-8",
+                file_encoding: "windows-1252",
+                convertible: true
+            }
+        );
+        assert_eq!(r.out, b"Gr\xf6\xdfe;Ort\n1;K\xf6ln\n");
+
+        let cfg = Config {
+            fixes: fix_only(crate::fix::Fix::Encoding),
+            ..cfg
+        };
+        let r = run_with(&data, cfg).unwrap();
+        assert_eq!(r.summary.repaired, 1);
+        // Ł ist in Windows-1252 nicht darstellbar: bleibt ein Fehler
+        assert_eq!(r.summary.invalid, 1);
+        assert!(matches!(
+            r.issues[1].kind,
+            IssueKind::ForeignEncoding {
+                convertible: false,
+                ..
+            }
+        ));
+        assert_eq!(r.out, b"Gr\xf6\xdfe;Ort\n1;K\xf6ln\n2;D\xfcsseldorf\n");
+    }
+
+    #[test]
+    fn header_in_other_encoding_is_converted() {
+        let cfg = Config {
+            fixes: fix_only(crate::fix::Fix::Encoding),
+            text_column: Some("Größe".into()),
+            ..config()
+        };
+        let r = run_with(b"id;Gr\xf6\xdfe\n1;x\n", cfg).unwrap();
+        assert_eq!(r.summary.header_repaired, 1);
+        assert!(!r.summary.is_clean());
+        assert_eq!(r.out, "id;Größe\n1;x\n".as_bytes());
+    }
+
+    #[test]
+    fn wrapped_lines_are_joined() {
+        let data =
+            "id;Text;Betrag\n1;Text mit\nUmbruch;5\n2;a;6\n3;über\r\ndrei\nZeilen;7\n4;kurz\n";
+        // ohne Korrektur: jede Teilzeile ist ein Fehler
+        let r = run(data);
+        assert_eq!(r.summary.invalid, 6);
+
+        let r = run_fixing(data, fix_only(crate::fix::Fix::Join));
+        assert_eq!(r.summary.records, 4);
+        assert_eq!(r.summary.repaired, 2);
+        assert_eq!(r.summary.invalid, 1);
+        assert_eq!(
+            kinds(&r)[..2],
+            [
+                (
+                    2,
+                    IssueKind::LinesJoined {
+                        column: "'Text'".into(),
+                        lines: 2
+                    }
+                ),
+                (
+                    5,
+                    IssueKind::LinesJoined {
+                        column: "'Text'".into(),
+                        lines: 3
+                    }
+                ),
+            ]
+        );
+        // Bericht zeigt alle Originalzeilen
+        assert_eq!(r.issues[0].content, "1;Text mit⏎Umbruch;5");
+        // letzte Zeile bleibt fehlerhaft (keine Folgezeile)
+        assert_eq!(
+            kinds(&r)[2],
+            (
+                8,
+                IssueKind::FieldCount {
+                    expected: 3,
+                    found: 2
+                }
+            )
+        );
+        assert_eq!(
+            r.out,
+            "id;Text;Betrag\n1;\"Text mit\nUmbruch\";5\n2;a;6\n3;\"über\ndrei\nZeilen\";7\n"
+                .as_bytes()
+        );
+    }
+
+    #[test]
+    fn failed_join_keeps_following_lines() {
+        // zwei unvollständige Zeilen, die zusammen zu viele Felder hätten
+        let r = run_fixing(
+            "a;b;c\n1;x\n2;y;z\n3;4;5\n",
+            fix_only(crate::fix::Fix::Join),
+        );
+        assert_eq!(r.summary.records, 3);
+        assert_eq!(r.summary.valid, 2);
+        assert_eq!(r.out, b"a;b;c\n2;y;z\n3;4;5\n");
+        // Typen passen nach dem Zusammenführen nicht: kein Zusammenführen
+        let cfg = Config {
+            fixes: fix_only(crate::fix::Fix::Join),
+            column_types: vec![ColumnTypeSpec {
+                column: "c".into(),
+                ty: ColumnType::Integer,
+            }],
+            ..config()
+        };
+        let r = run_with(b"a;b;c\n1;x\ny;z\n", cfg).unwrap();
+        assert_eq!(r.summary.invalid, 2);
+    }
+
+    #[test]
+    fn lone_cr_is_noted_and_cleaned() {
+        let data = "a;b\n1;x\ry\n2;\"p\rq\"\n";
+        let r = run(data);
+        assert_eq!(
+            kinds(&r),
+            [
+                (2, IssueKind::LoneCr { fixed: false }),
+                (3, IssueKind::LoneCr { fixed: false }),
+            ]
+        );
+        assert!(r.summary.is_clean(), "nur Hinweise");
+        assert_eq!(r.out, data.as_bytes());
+
+        let r = run_fixing(data, fix_only(crate::fix::Fix::Cr));
+        assert_eq!(r.issues[0].kind, IssueKind::LoneCr { fixed: true });
+        assert_eq!(r.issues[0].content, "1;x␍y");
+        assert_eq!(r.summary.valid, 2);
+        assert_eq!(r.out, b"a;b\n1;x y\n2;\"p\nq\"\n");
+
+        // CRLF ist kein einzelnes CR; bei CR-Zeilenenden kein Befund
+        assert!(
+            run("a;b\r\n1;2\r\n")
+                .issues
+                .iter()
+                .all(|i| !matches!(i.kind, IssueKind::LoneCr { .. }))
+        );
+        let cfg = Config {
+            cr_line_breaks: true,
+            ..config()
+        };
+        let r = run_with(b"a;b\n1;x\ry\n", cfg).unwrap();
+        assert!(r.issues.is_empty());
+    }
+
+    #[test]
+    fn unclosed_quotes_are_repaired() {
+        let data = "a;b;c\n1;\"offen;8\n3;x;y\n";
+        let r = run(data);
+        assert_eq!(r.summary.invalid, 1);
+        assert!(r.issues[0].kind.to_string().contains("--fix unclosed"));
+
+        let r = run_fixing(data, fix_only(crate::fix::Fix::Unclosed));
+        assert_eq!(r.summary.records, 2);
+        assert_eq!(r.summary.repaired, 1);
+        assert_eq!(
+            kinds(&r),
+            [(
+                2,
+                IssueKind::UnclosedQuoteRepaired {
+                    how: QuoteRepair::Literal
+                }
+            )]
+        );
+        // Bericht zeigt die Originalzeile
+        assert_eq!(r.issues[0].content, "1;\"offen;8");
+        assert_eq!(r.out, b"a;b;c\n1;\"\"\"offen\";8\n3;x;y\n");
+
+        // schließen am Zeilenende, wenn das die Feldanzahl ergibt
+        let r = run_fixing("a;b\n1;\"x;y\n", fix_only(crate::fix::Fix::Unclosed));
+        assert_eq!(
+            kinds(&r),
+            [(
+                2,
+                IssueKind::UnclosedQuoteRepaired {
+                    how: QuoteRepair::Closed
+                }
+            )]
+        );
+        assert_eq!(r.out, b"a;b\n1;\"x;y\"\n");
+
+        // passt in keiner Variante: bleibt ein Fehler
+        let r = run_fixing("a;b;c;d\n1;\"x;y\n", fix_only(crate::fix::Fix::Unclosed));
+        assert_eq!(kinds(&r), [(2, IssueKind::UnclosedQuote)]);
+    }
+
+    #[test]
+    fn missing_fields_are_filled() {
+        let data = "a;b;c\n1;x\n2\n3;y;z\n";
+        let r = run(data);
+        assert!(r.issues[0].kind.to_string().contains("--fix fill"));
+
+        let r = run_fixing(data, fix_only(crate::fix::Fix::Fill));
+        assert_eq!(r.summary.repaired, 2);
+        assert_eq!(
+            kinds(&r),
+            [
+                (2, IssueKind::FieldsFilled { added: 1 }),
+                (3, IssueKind::FieldsFilled { added: 2 }),
+            ]
+        );
+        assert_eq!(r.out, b"a;b;c\n1;x;\n2;;\n3;y;z\n");
+    }
+
+    #[test]
+    fn join_takes_precedence_over_fill() {
+        let fixes = Fixes {
+            join: true,
+            fill: true,
+            ..Fixes::default()
+        };
+        let r = run_fixing("a;b;c\n1;Text mit\nUmbruch;5\n2;kurz\n", fixes);
+        assert_eq!(
+            kinds(&r),
+            [
+                (
+                    2,
+                    IssueKind::LinesJoined {
+                        column: "'b'".into(),
+                        lines: 2
+                    }
+                ),
+                (4, IssueKind::FieldsFilled { added: 1 }),
+            ]
+        );
+        assert_eq!(r.out, b"a;b;c\n1;\"Text mit\nUmbruch\";5\n2;kurz;\n");
     }
 }

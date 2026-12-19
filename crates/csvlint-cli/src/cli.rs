@@ -75,8 +75,12 @@ pub struct Cli {
     /// getrennt): trailing = leere Felder am Zeilenende entfernen, quotes = nicht
     /// verdoppelte Anführungszeichen in maskierten Feldern verdoppeln, eol =
     /// fehlendes Zeilenende am Dateiende ergänzen, header = leere und doppelte
-    /// Spaltennamen eindeutig machen, all = alle. Korrigierte Datensätze werden
-    /// als Warnung gemeldet und in --out übernommen.
+    /// Spaltennamen eindeutig machen, encoding = Zeilen in anderer Kodierung
+    /// umwandeln (UTF-8 ↔ Windows-1252), join = umgebrochene Zeilen zusammenführen,
+    /// cr = einzelne CR-Zeichen mitten in der Zeile bereinigen, unclosed = nicht
+    /// geschlossenes Anführungszeichen reparieren, fill = fehlende Felder am
+    /// Zeilenende leer auffüllen, all = alle.
+    /// Korrigierte Datensätze werden als Warnung gemeldet und in --out übernommen.
     #[arg(
         short = 'f',
         long,

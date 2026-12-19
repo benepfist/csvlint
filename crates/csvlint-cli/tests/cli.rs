@@ -425,3 +425,76 @@ fn fixes_repair_low_risk_problems() {
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("unbekannte Korrektur"));
 }
+
+#[test]
+fn mixed_encoding_wrapped_lines_and_lone_cr() {
+    let dir = tmp("fix2");
+    let input = dir.join("in.csv");
+    let out = dir.join("out.csv");
+    // überwiegend UTF-8, eine Zeile Windows-1252, eine umgebrochene Zeile,
+    // ein einzelnes CR
+    let mut data = "Name;Ort;Notiz\nÄrger;Köln;über\nWeiß;Graz;a\rb\n"
+        .as_bytes()
+        .to_vec();
+    data.extend_from_slice(b"M\xfcller;Ulm;x\n");
+    data.extend_from_slice("Groß;Bad\nHonnef;y\n".as_bytes());
+    fs::write(&input, &data).unwrap();
+
+    let o = csvlint(&[input.as_os_str(), "-out".as_ref(), out.as_os_str()]);
+    assert_eq!(o.status.code(), Some(1));
+    let text = stdout(&o);
+    assert!(text.contains("UTF-8 (erkannt)"), "{text}");
+    assert!(text.contains("(Korrektur: --fix encoding)"), "{text}");
+    assert!(text.contains("(Korrektur: --fix cr)"), "{text}");
+
+    let o = csvlint(&[
+        input.as_os_str(),
+        "-out".as_ref(),
+        out.as_os_str(),
+        "--fix".as_ref(),
+        "encoding,join,cr".as_ref(),
+    ]);
+    let text = stdout(&o);
+    assert!(
+        text.contains("Zeile war windows-1252-kodiert; nach UTF-8 umgewandelt"),
+        "{text}"
+    );
+    assert!(text.contains("2 Zeilen zusammengeführt"), "{text}");
+    assert!(text.contains("fehlerhaft:      0"), "{text}");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "Name;Ort;Notiz\nÄrger;Köln;über\nWeiß;Graz;a b\nMüller;Ulm;x\nGroß;\"Bad\nHonnef\";y\n"
+    );
+}
+
+#[test]
+fn unclosed_quotes_and_missing_fields() {
+    let dir = tmp("fix3");
+    let input = dir.join("in.csv");
+    let out = dir.join("out.csv");
+    fs::write(&input, "id;Name;Wert\n1;\"Meier;5\n2;Huber\n3;Kurz;7\n").unwrap();
+
+    let o = csvlint(&[input.as_os_str(), "-out".as_ref(), out.as_os_str()]);
+    let text = stdout(&o);
+    assert!(text.contains("(Korrektur: --fix unclosed)"), "{text}");
+    assert!(text.contains("(Korrektur: --fix fill)"), "{text}");
+
+    let o = csvlint(&[
+        input.as_os_str(),
+        "-out".as_ref(),
+        out.as_os_str(),
+        "-f".as_ref(),
+        "unclosed,fill".as_ref(),
+    ]);
+    let text = stdout(&o);
+    assert!(
+        text.contains("als Zeichen in den Wert übernommen"),
+        "{text}"
+    );
+    assert!(text.contains("fehlendes Feld leer ergänzt"), "{text}");
+    assert!(text.contains("fehlerhaft:      0"), "{text}");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "id;Name;Wert\n1;\"\"\"Meier\";5\n2;Huber;\n3;Kurz;7\n"
+    );
+}
