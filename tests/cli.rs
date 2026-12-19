@@ -61,7 +61,7 @@ fn latin1_crlf_out_keeps_bytes_but_converts_line_endings() {
     let report = fs::read_to_string(&report).unwrap();
     assert!(
         report.contains(
-            "Zeile 1 [Warnung]: Zeilenenden nicht im Linux-Format (LF): CRLF (Windows) in 5 von 5 Zeilen"
+            "Zeile 1 [Hinweis]: Zeilenenden nicht im Linux-Format (LF): CRLF (Windows) in 5 von 5 Zeilen"
         ),
         "{report}"
     );
@@ -109,7 +109,7 @@ fn utf16_input_with_conversion_and_repair() {
     assert!(report.contains("UTF-16LE mit BOM (erkannt)"), "{report}");
     assert!(report.contains("TAB (erkannt)"), "{report}");
     assert!(
-        report.contains("Zeile 1 [Warnung]: Datei beginnt mit Byte-Order-Mark (BOM, UTF-16LE)"),
+        report.contains("Zeile 1 [Hinweis]: Datei beginnt mit Byte-Order-Mark (BOM, UTF-16LE)"),
         "{report}"
     );
 
@@ -121,7 +121,7 @@ fn utf16_input_with_conversion_and_repair() {
 }
 
 #[test]
-fn utf8_bom_is_reported_and_not_written() {
+fn utf8_bom_is_noted_and_not_written() {
     let dir = tmp("bom");
     let input = dir.join("in.csv");
     let out = dir.join("out.csv");
@@ -129,14 +129,14 @@ fn utf8_bom_is_reported_and_not_written() {
     fs::write(&input, "\u{feff}id;Name\n1;Ä\n\u{feff}2;Ö\n").unwrap();
 
     let o = csvlint(&[input.as_os_str(), "-out".as_ref(), out.as_os_str()]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(0), "BOM ist nur ein Hinweis");
     let report = stdout(&o);
     assert!(
-        report.contains("Zeile 1 [Warnung]: Datei beginnt mit Byte-Order-Mark (BOM, UTF-8); --out schreibt ohne BOM"),
+        report.contains("Zeile 1 [Hinweis]: Datei beginnt mit Byte-Order-Mark (BOM, UTF-8); --out schreibt ohne BOM"),
         "{report}"
     );
     assert!(
-        report.contains("Zeile 3 [Warnung]: Byte-Order-Mark (U+FEFF) am Zeilenanfang entfernt"),
+        report.contains("Zeile 3 [Hinweis]: Byte-Order-Mark (U+FEFF) am Zeilenanfang entfernt"),
         "{report}"
     );
     assert!(
@@ -333,4 +333,23 @@ fn lf_file_is_clean() {
     let o = csvlint(&[input.as_os_str()]);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     assert!(stdout(&o).contains("Zeilenenden:       LF\n"));
+}
+
+#[test]
+fn excel_style_file_with_bom_and_crlf_exits_zero() {
+    let dir = tmp("excel");
+    let input = dir.join("in.csv");
+    fs::write(&input, "\u{feff}id;Name\r\n1;Müller\r\n").unwrap();
+    let o = csvlint(&[input.as_os_str()]);
+    let report = stdout(&o);
+    assert_eq!(o.status.code(), Some(0), "{report}");
+    assert!(
+        report.contains("[Hinweis]: Datei beginnt mit Byte-Order-Mark"),
+        "{report}"
+    );
+    assert!(
+        report.contains("[Hinweis]: Zeilenenden nicht im Linux-Format"),
+        "{report}"
+    );
+    assert!(!report.contains("[Warnung]"), "{report}");
 }

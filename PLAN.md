@@ -28,9 +28,9 @@ csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <K
 Alle langen Optionen funktionieren auch mit einem Bindestrich (`-out`, `-report`,
 `-encoding` …); sie werden vor clap umgeschrieben (`cli::normalize_args`).
 
-**Exit-Codes:** `0` fehlerfrei · `1` Fehler oder Warnungen (fehlerhafte, reparierte Zeilen, Typ-Abweichungen, Zeilenenden, BOM) ·
-`2` Laufzeitfehler (Datei fehlt, unbekannte Spalte …). Leere Zeilen beeinflussen
-den Exit-Code nicht; Zeilenenden ungleich LF und BOMs sind Warnungen (Exit-Code 1).
+**Exit-Codes:** `0` fehlerfrei · `1` Fehler oder Warnungen (fehlerhafte, reparierte Zeilen, Typ-Abweichungen) ·
+`2` Laufzeitfehler (Datei fehlt, unbekannte Spalte …). **Hinweise** (leere Zeilen,
+Zeilenenden, BOM) beeinflussen den Exit-Code nicht.
 
 ## Architektur
 
@@ -82,9 +82,9 @@ Nicht darstellbare Zeichen → Zeile wird als Fehler gemeldet und nicht geschrie
 | zu viele Felder, Reparatur passt nicht zu den Spaltentypen | Fehler | nein |
 | Wert passt nicht zum Spaltentyp | Warnung | ja |
 | Zeichen in `--out-encoding` nicht darstellbar | Fehler | nein |
-| Zeilenenden nicht LF (CRLF, CR) – **einmal pro Datei** | Warnung | ja, mit LF |
-| BOM am Dateianfang (auch: passt nicht zu `--encoding`) – einmal pro Datei | Warnung | ja, ohne BOM |
-| BOM (U+FEFF) am Anfang einer späteren Zeile | Warnung | ja, BOM entfernt |
+| Zeilenenden nicht LF (CRLF, CR) – **einmal pro Datei** | Hinweis | ja, mit LF |
+| BOM am Dateianfang (auch: passt nicht zu `--encoding`) – einmal pro Datei | Hinweis | ja, ohne BOM |
+| BOM (U+FEFF) am Anfang einer späteren Zeile | Hinweis | ja, BOM entfernt |
 
 ### Nicht maskierte Trennzeichen in Freitext
 Ohne `--text-column`: Zeilen mit zu vielen Feldern werden mit dem Hinweis auf ein
@@ -135,7 +135,7 @@ Typprüfung listet die Zusammenfassung alle Spalten mit Typ und Herkunft
 
 ### Zeilenenden
 Pro physischer Zeile wird das Zeilenende gezählt: LF (Linux), CRLF (Windows), CR
-(klassisches Mac OS). Ist nicht jede Zeile LF, gibt es **eine** Warnung für die
+(klassisches Mac OS). Ist nicht jede Zeile LF, gibt es **einen** Hinweis für die
 ganze Datei, an der ersten betroffenen Zeile und mit Anzahl je Art, z.B.
 „CRLF (Windows) in 12 von 12 Zeilen“. Der Bericht steht am Ende der Befunde, da
 die Zahlen erst nach dem Durchlauf feststehen. Die Zusammenfassung zeigt
@@ -150,7 +150,7 @@ normaler Inhalt.
 
 ### Byte-Order-Mark (BOM)
 - **Am Dateianfang:** wird erkannt (UTF-8, UTF-16LE/BE), beim Lesen übersprungen
-  und als Warnung gemeldet. Die Zusammenfassung zeigt `Kodierung: UTF-8 mit BOM`.
+  und als Hinweis gemeldet. Die Zusammenfassung zeigt `Kodierung: UTF-8 mit BOM`.
 - **Passt nicht zu `--encoding`** (z.B. UTF-8-BOM, gelesen als Latin-1): Die BOM
   wird trotzdem übersprungen – früher landete sie als `ï»¿` im ersten
   Spaltennamen – und mit beiden Kodierungen gemeldet.
@@ -175,8 +175,8 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
 2b. **Spaltentypen** ✅ – Erkennung (Ganzzahl, Zahl, Datum, Text), Typ-Warnungen,
    Plausibilitätsprüfung reparierter Zeilen; opt-in über `--type-check` und
    `--column-type`
-2c. **Zeilenenden** ✅ – Erkennung LF/CRLF/CR, Warnung, `--out` schreibt LF
-2d. **BOM** ✅ – Warnung bei BOM am Dateianfang, BOM-Konflikt mit `--encoding`,
+2c. **Zeilenenden** ✅ – Erkennung LF/CRLF/CR, Hinweis, `--out` schreibt LF
+2d. **BOM** ✅ – Hinweis bei BOM am Dateianfang, BOM-Konflikt mit `--encoding`,
    BOM im Dateiinneren; `--out` immer ohne BOM
 3. **Ausgabe**
    - `--format text|json|csv` für den Bericht
@@ -199,10 +199,13 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
 - Die Typprüfung ist opt-in (`--type-check`, `--column-type`); Typ-Abweichungen
   sind Warnungen (Zeile bleibt in `--out`), führen aber zu Exit-Code 1.
 - Ohne Typprüfung werden Reparaturen über `--text-column` ungeprüft übernommen.
-- Zeilenenden ungleich LF sind eine Warnung (eine pro Datei); `--out` wandelt
+- Zeilenenden ungleich LF sind ein Hinweis (einer pro Datei); `--out` wandelt
   sie immer in LF um. Das ersetzt für Zeilenenden die byte-genaue Übernahme.
 - `--out` wird immer ohne BOM geschrieben, auch bei `--out-encoding utf16`.
-  BOMs sind Warnungen (Exit-Code 1).
+  BOMs sind Hinweise.
+- Zeilenenden und BOM sind nur Hinweise (Exit-Code bleibt 0): Es sind
+  Formatfragen, die `--out` ohnehin bereinigt; typische Excel-/Windows-CSVs
+  gelten damit nicht als fehlerhaft.
 
 ## Bekannte Grenzen
 - Die Reparatur bleibt eine Heuristik: Passen nach dem Zusammenführen zufällig

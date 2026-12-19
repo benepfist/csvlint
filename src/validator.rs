@@ -109,12 +109,12 @@ pub enum IssueKind {
 impl IssueKind {
     pub fn severity(&self) -> Severity {
         match self {
-            IssueKind::EmptyLine => Severity::Info,
-            IssueKind::Repaired { .. }
-            | IssueKind::TypeMismatch { .. }
+            // Formatfragen, die --out ohnehin bereinigt: beeinflussen den Exit-Code nicht
+            IssueKind::EmptyLine
             | IssueKind::LineEndings { .. }
             | IssueKind::FileBom(_)
-            | IssueKind::StrayBom => Severity::Warning,
+            | IssueKind::StrayBom => Severity::Info,
+            IssueKind::Repaired { .. } | IssueKind::TypeMismatch { .. } => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -236,15 +236,12 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Datei ist fehlerfrei (Hinweise zu leeren Zeilen zählen nicht).
+    /// Datei ist fehlerfrei. Hinweise (leere Zeilen, Zeilenenden, BOM) zählen nicht.
     pub fn is_clean(&self) -> bool {
         self.invalid == 0
             && self.repaired == 0
             && self.type_warnings == 0
             && self.header_errors == 0
-            && self.eol.non_lf() == 0
-            && self.file_bom == 0
-            && self.stray_boms == 0
     }
 }
 
@@ -668,10 +665,10 @@ mod tests {
     }
 
     #[test]
-    fn crlf_file_gets_one_warning_and_lf_output() {
+    fn crlf_file_gets_one_note_and_lf_output() {
         let r = run("a;b\r\n\"x\r\ny\";2\r\n\r\n1;2\r\n");
         assert_eq!(r.summary.valid, 2);
-        assert!(!r.summary.is_clean());
+        assert!(r.summary.is_clean(), "Hinweise zählen nicht");
         assert_eq!(
             kinds(&r),
             [
@@ -686,7 +683,7 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(r.issues[1].kind.severity(), Severity::Warning);
+        assert_eq!(r.issues[1].kind.severity(), Severity::Info);
         // auch der Umbruch im maskierten Feld wird LF
         assert_eq!(r.out, b"a;b\n\"x\ny\";2\n1;2\n");
     }
@@ -1057,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn file_bom_is_reported_once() {
+    fn file_bom_is_noted_once() {
         let cfg = Config {
             file_bom: Some(FileBom {
                 bom: "UTF-8",
@@ -1076,9 +1073,9 @@ mod tests {
                 })
             )]
         );
-        assert_eq!(r.issues[0].kind.severity(), Severity::Warning);
+        assert_eq!(r.issues[0].kind.severity(), Severity::Info);
         assert_eq!(r.summary.file_bom, 1);
-        assert!(!r.summary.is_clean());
+        assert!(r.summary.is_clean());
         assert_eq!(r.out, b"a;b\n1;2\n");
     }
 
@@ -1089,7 +1086,8 @@ mod tests {
         let r = run(data);
         assert_eq!(r.summary.stray_boms, 1);
         assert_eq!(kinds(&r), [(3, IssueKind::StrayBom)]);
-        assert_eq!(r.issues[0].kind.severity(), Severity::Warning);
+        assert_eq!(r.issues[0].kind.severity(), Severity::Info);
+        assert!(r.summary.is_clean());
         // BOM ist weg; die doppelte Kopfzeile ist hier ein normaler Datensatz
         assert_eq!(r.out, b"a;b\n1;2\na;b\n3;4\n");
     }
