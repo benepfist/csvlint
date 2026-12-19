@@ -4,11 +4,12 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io::{BufRead, Write};
+use std::ops::Range;
 
 use anyhow::{Context, Result, bail};
 use encoding_rs::Encoding;
 
-use crate::encoding::{decode_lossy, decode_strict};
+use crate::encoding::{decode_lossy, decode_strict, encode};
 use crate::fix::{self, Fixes, Join, NameProblem, QuoteRepair};
 use crate::output::OutWriter;
 use crate::parse::{Parsed, parse, strip_eol};
@@ -316,8 +317,13 @@ pub struct Issue {
     /// Zeilennummer in der Datei (1-basiert, Startzeile des Datensatzes).
     pub line: u64,
     pub kind: IssueKind,
-    /// Inhalt der Zeile zur Anzeige im Bericht (Zeilenumbrüche als `⏎`).
+    /// Inhalt der Zeile zur Anzeige im Bericht (Zeilenumbrüche als `⏎`,
+    /// einzelne CR als `␍`).
     pub content: String,
+    /// Stellen in `content`, die den Befund betreffen (Byte-Bereiche auf
+    /// Zeichengrenzen, aufsteigend, ohne Überlappung), z.B. das fehlerhafte
+    /// Feld. Leer, wenn sich keine Stelle angeben lässt.
+    pub marks: Vec<Range<usize>>,
 }
 
 /// Zusammenfassung eines Laufs.
@@ -446,10 +452,13 @@ pub fn validate<R: BufRead, W: Write>(
     let mut schema: Option<Schema> = None;
 
     let mut report = |line: u64, kind: IssueKind, raw: &[u8]| {
+        let content = display(config.encoding, raw);
+        let marks = issue_marks(config, &kind, raw, &content);
         on_issue(&Issue {
             line,
             kind,
-            content: display(config.encoding, raw),
+            content,
+            marks,
         })
     };
 
@@ -913,10 +922,96 @@ fn resolve_column(option: &str, spec: &str, names: &[String], count: usize) -> R
 }
 
 fn display(encoding: &'static Encoding, raw: &[u8]) -> String {
-    let text = decode_lossy(encoding, strip_eol(raw));
+    display_text(encoding, strip_eol(raw))
+}
+
+/// Anzeigetext ohne Entfernen des Zeilenendes.
+fn display_text(encoding: &'static Encoding, bytes: &[u8]) -> String {
+    let text = decode_lossy(encoding, bytes);
     text.replace("\r\n", "⏎")
         .replace('\n', "⏎")
         .replace('\r', "␍")
+}
+
+/// Stellen im angezeigten Inhalt `content`, die zum Befund gehören.
+fn issue_marks(config: &Config, kind: &IssueKind, raw: &[u8], content: &str) -> Vec<Range<usize>> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let encoding = config.encoding;
+    let bytes = strip_eol(raw);
+    // Byte-Bereich der Zeile → Bereich im angezeigten Inhalt. Feldgrenzen
+    // liegen an ASCII-Zeichen, daher passen beide Darstellungen zusammen.
+    let span = |start: usize, end: usize| {
+        display_text(encoding, &bytes[..start]).len()..display_text(encoding, &bytes[..end]).len()
+    };
+    let fields = || parse(bytes, config.delimiter);
+    let chars = |pick: &dyn Fn(char) -> bool| -> Vec<Range<usize>> {
+        content
+            .char_indices()
+            .filter(|&(_, c)| pick(c))
+            .map(|(i, c)| i..i + c.len_utf8())
+            .collect()
+    };
+
+    match kind {
+        // überzählige Felder samt Trennzeichen davor
+        IssueKind::FieldCount { expected, found } if found > expected => fields()
+            .fields
+            .get(*expected)
+            .map(|f| vec![span(f.start - 1, bytes.len())])
+            .unwrap_or_default(),
+        IssueKind::TrailingFieldsRemoved { removed } => {
+            let p = fields();
+            let n = p.fields.len();
+            if *removed < n {
+                vec![span(p.fields[n - removed].start - 1, bytes.len())]
+            } else {
+                Vec::new()
+            }
+        }
+        IssueKind::MalformedQuote { field } => fields()
+            .fields
+            .get(*field)
+            .map(|f| vec![span(f.start, f.end)])
+            .unwrap_or_default(),
+        IssueKind::QuotesEscaped => {
+            let p = fields();
+            p.quote_errors
+                .iter()
+                .filter_map(|&i| p.fields.get(i))
+                .map(|f| span(f.start, f.end))
+                .collect()
+        }
+        // vom öffnenden Anführungszeichen bis zum Zeilenende
+        IssueKind::UnclosedQuote | IssueKind::UnclosedQuoteRepaired { .. } => fields()
+            .fields
+            .last()
+            .map(|f| vec![span(f.start, bytes.len())])
+            .unwrap_or_default(),
+        // Felder mit dem beanstandeten Wert
+        IssueKind::TypeMismatch { value, .. } | IssueKind::RepairRejected { value, .. } => fields()
+            .fields
+            .iter()
+            .filter(|f| field_value(encoding, bytes, f) == value.as_str())
+            .map(|f| span(f.start, f.end))
+            .collect(),
+        IssueKind::ColumnName { column, .. } => fields()
+            .fields
+            .get(*column)
+            .map(|f| vec![span(f.start, f.end)])
+            .unwrap_or_default(),
+        IssueKind::InvalidEncoding { .. } => chars(&|c| c == '\u{FFFD}'),
+        IssueKind::LoneCr { .. } => chars(&|c| c == '␍'),
+        IssueKind::LinesJoined { .. } => chars(&|c| c == '⏎'),
+        IssueKind::Unencodable { encoding: target } => {
+            match Encoding::for_label(target.as_bytes()) {
+                Some(target) => chars(&|c| encode(target, c.encode_utf8(&mut [0; 4])).is_none()),
+                None => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1759,5 +1854,59 @@ mod tests {
             ]
         );
         assert_eq!(r.out, b"a;b;c\n1;\"Text mit\nUmbruch\";5\n2;kurz;\n");
+    }
+
+    /// Markierte Texte eines Befunds.
+    fn marked(issue: &Issue) -> Vec<&str> {
+        issue
+            .marks
+            .iter()
+            .map(|r| &issue.content[r.clone()])
+            .collect()
+    }
+
+    #[test]
+    fn marks_point_to_the_problem() {
+        let r = run("a;b\n1;2;x;y\n\"ö\";\"er sagte \"nein\"\"\nü;\"offen\n");
+        assert_eq!(marked(&r.issues[0]), [";x;y"]); // überzählige Felder
+        assert_eq!(marked(&r.issues[1]), ["\"er sagte \"nein\"\""]); // Feld mit Quote-Fehler
+        assert_eq!(marked(&r.issues[2]), ["\"offen"]); // offenes Anführungszeichen
+
+        // Typ-Abweichung: der Wert, auch hinter Umlauten und mehrzeiligen Feldern
+        let cfg = Config {
+            column_types: vec![ColumnTypeSpec {
+                column: "b".into(),
+                ty: ColumnType::Number,
+            }],
+            ..config()
+        };
+        let r = run_with("a;b\n\"ä\nö\";viel\n".as_bytes(), cfg).unwrap();
+        assert_eq!(r.issues[0].content, "\"ä⏎ö\";viel");
+        assert_eq!(marked(&r.issues[0]), ["viel"]);
+    }
+
+    #[test]
+    fn marks_for_encoding_and_special_characters() {
+        let r = run_with(b"a;b\n1;M\xfcller\n", config()).unwrap();
+        assert_eq!(marked(&r.issues[0]), ["\u{FFFD}"]);
+
+        let r = run("a;b\n1;x\ry\r\n");
+        let cr = r
+            .issues
+            .iter()
+            .find(|i| matches!(i.kind, IssueKind::LoneCr { .. }))
+            .unwrap();
+        assert_eq!(marked(cr), ["␍"]);
+
+        let r = run_fixing("a;b;c\n1;x\ny;2\n", fix_only(crate::fix::Fix::Join));
+        assert_eq!(marked(&r.issues[0]), ["⏎"]);
+
+        let r = run("id;;Name;name\n1;2;3;4\n");
+        assert_eq!(marked(&r.issues[0]), [""]); // leerer Name: leerer Bereich
+        assert_eq!(marked(&r.issues[1]), ["name"]);
+
+        // Befunde ohne Zeileninhalt haben keine Markierung
+        let r = run("a;b\n\n1;2\n");
+        assert!(r.issues[0].marks.is_empty());
     }
 }

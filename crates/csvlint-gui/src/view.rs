@@ -14,7 +14,7 @@ use std::time::Duration;
 use csvlint_core::report::{describe_eol, display_delimiter};
 use csvlint_core::{FileInfo, Fix, Issue, Outcome, Phase, Severity};
 use gpui::{
-    AnyElement, Context, ExternalPaths, FontWeight, PathPromptOptions, SharedString,
+    AnyElement, Context, ExternalPaths, FontWeight, PathPromptOptions, SharedString, StyledText,
     UniformListScrollHandle, Window, div, prelude::*, px, relative, rgb, uniform_list,
 };
 
@@ -83,6 +83,18 @@ fn fix_label(fix: Fix) -> &'static str {
         Fix::Unclosed => "Offene Anführungszeichen reparieren",
         Fix::Fill => "Fehlende Felder auffüllen",
     }
+}
+
+/// Zeileninhalt eines Befunds, betroffene Stellen hervorgehoben.
+fn content_text(issue: &Issue) -> StyledText {
+    let style = theme::mark_style(issue.kind.severity());
+    StyledText::new(issue.content.clone()).with_highlights(
+        issue
+            .marks
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| (r.clone(), style)),
+    )
 }
 
 /// Statuszeile unten im Fenster.
@@ -811,7 +823,7 @@ impl CsvLint {
                                 .truncate()
                                 .font_family(mono_font())
                                 .text_color(rgb(MUTED))
-                                .child(issue.content.clone()),
+                                .child(content_text(issue)),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected = Some(ix);
@@ -942,7 +954,7 @@ impl CsvLint {
                         .rounded(px(3.))
                         .bg(rgb(BG))
                         .font_family(mono_font())
-                        .child(issue.content.clone()),
+                        .child(content_text(issue)),
                 )
             });
         Some(

@@ -106,6 +106,10 @@ println!("{} fehlerhaft", outcome.summary.invalid);
   alle 50 ms ab und liest dabei `control.progress()`. „Abbrechen“ ruft `cancel()`.
 - **Befundliste:** virtualisiert (`uniform_list`), damit auch Hunderttausende
   Befunde flüssig bleiben; Filter je Schwere arbeiten auf einer Indexliste.
+- **Markierungen:** `Issue::marks` liefert die betroffenen Stellen als
+  Byte-Bereiche in `Issue::content` (`validator::issue_marks`); die GUI zeigt sie
+  per `StyledText::with_highlights` in der Farbe der Schwere. Keine Markierung
+  z.B. bei zu wenigen Feldern, Freitext-Reparatur und Hinweisen ohne Inhalt.
 - **Keine Texteingaben:** Alle Einstellungen sind Auswahlen (Trennzeichen und
   Kodierungen aus festen Listen, Spalten aus der Vorschau). Das spart ein
   Eingabefeld, das gpui nicht mitbringt.

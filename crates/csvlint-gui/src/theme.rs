@@ -1,7 +1,9 @@
 //! Farben und einfache Bedienelemente aus gpui-Grundelementen.
 
 use csvlint_core::Severity;
-use gpui::{Div, ElementId, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb};
+use gpui::{
+    Div, ElementId, FontWeight, HighlightStyle, SharedString, Stateful, div, prelude::*, px, rgb,
+};
 
 pub const BG: u32 = 0xf5f6f8;
 pub const PANEL: u32 = 0xffffff;
@@ -29,6 +31,21 @@ pub fn mono_font() -> &'static str {
         "Menlo"
     } else {
         "DejaVu Sans Mono"
+    }
+}
+
+/// Hervorhebung der betroffenen Stelle im Zeileninhalt.
+pub fn mark_style(severity: Severity) -> HighlightStyle {
+    let (fg, bg) = match severity {
+        Severity::Error => (ERROR, 0xf6c4be),
+        Severity::Warning => (WARNING, 0xffdc94),
+        Severity::Info => (INFO, 0xc6d8f6),
+    };
+    HighlightStyle {
+        color: Some(rgb(fg).into()),
+        background_color: Some(rgb(bg).into()),
+        font_weight: Some(FontWeight::BOLD),
+        ..Default::default()
     }
 }
 

@@ -90,7 +90,9 @@ csvlint-gui daten.csv        # Datei direkt öffnen und prüfen
   der erkannte Typ.
 - **Befunde** erscheinen schon während der Prüfung. Fehler, Warnungen und
   Hinweise lassen sich einzeln ein- und ausblenden; ein Klick auf eine Zeile
-  zeigt Meldung und Inhalt vollständig.
+  zeigt Meldung und Inhalt vollständig. Die betroffene Stelle im Inhalt (z.B.
+  überzählige Felder, das falsch maskierte Feld, der Wert mit falschem Typ)
+  ist in Liste und Detailansicht farbig hervorgehoben.
 - **Bereinigte Datei speichern…** schreibt dieselbe Datei wie `--out`,
   **Bericht speichern…** denselben Textbericht wie `--report`.
 - Große Dateien: Fortschrittsbalken und **Abbrechen**; eine abgebrochene
