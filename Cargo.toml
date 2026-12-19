@@ -8,3 +8,11 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 encoding_rs = "0.8.44"
 encoding_rs_io = "0.1.8"
+
+[profile.release]
+# kleines, schnelles Binary für die Auslieferung
+opt-level = 3
+lto = true          # Optimierung über Crate-Grenzen hinweg
+codegen-units = 1   # bessere Optimierung, langsamerer Build
+panic = "abort"     # kein Unwinding nötig für ein CLI-Tool
+strip = true        # Debug-Symbole entfernen

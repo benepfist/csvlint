@@ -166,6 +166,20 @@ Dateiende oder `--max-record-lines` offen, wird nur die erste Zeile als Fehler
 gemeldet und die Prüfung ab der nächsten Zeile fortgesetzt – ein einzelnes
 fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
 
+## Build
+
+```
+cargo build --release                                       # Windows: target/release/csvlint.exe
+rustup target add x86_64-unknown-linux-musl                 # einmalig
+cargo build --release --target x86_64-unknown-linux-musl    # Linux: target/x86_64-unknown-linux-musl/release/csvlint
+```
+
+Der Linux-Build läuft direkt unter Windows: statisch gegen musl gelinkt, mit dem
+von Rust mitgelieferten Linker `rust-lld` (`.cargo/config.toml`). Das Binary
+hat keine Abhängigkeiten und läuft auf jeder x86_64-Linux-Distribution.
+Release-Profil (`Cargo.toml`): LTO, `codegen-units = 1`, `panic = "abort"`,
+`strip = true`.
+
 ## Phasen
 
 1. **Grundgerüst** ✅
@@ -188,8 +202,8 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
      Reparatur als einzige typkonsistent ist
    - weitere Typen: Wahrheitswert, Betrag mit Währung/Prozent
    - doppelte/leere Spaltennamen in der Kopfzeile
-5. **Qualität & Auslieferung**
-   - CI (GitHub Actions: fmt, clippy, test), Release-Builds für Windows/Linux
+5. **Qualität & Auslieferung** (Release-Builds Windows/Linux ✅, v0.1.0)
+   - CI (GitHub Actions: fmt, clippy, test, Release-Builds)
 
 ## Getroffene Entscheidungen
 - Leere Zeilen werden übersprungen und nur als Hinweis im Bericht aufgeführt.
