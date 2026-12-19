@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use csvlint_core::report::{describe_eol, display_delimiter};
-use csvlint_core::{FileInfo, Issue, Outcome, Phase, Severity};
+use csvlint_core::{FileInfo, Fix, Issue, Outcome, Phase, Severity};
 use gpui::{
     AnyElement, Context, ExternalPaths, FontWeight, PathPromptOptions, SharedString,
     UniformListScrollHandle, Window, div, prelude::*, px, relative, rgb, uniform_list,
@@ -58,10 +58,27 @@ fn severity_plural(s: Severity) -> &'static str {
 /// Die Meldungen aus dem Core nennen CLI-Optionen; in der GUI heißen die
 /// Bedienelemente anders.
 fn gui_wording(text: &str) -> String {
+    let mut text = text.to_string();
+    for fix in Fix::ALL {
+        text = text.replace(
+            &format!("(Korrektur: --fix {fix})"),
+            &format!("(Korrektur: „{}“)", fix_label(fix)),
+        );
+    }
     text.replace("siehe --text-column", "Freitext-Spalte festlegen")
         .replace("(--out schreibt LF)", "(bereinigte Datei erhält LF)")
         .replace("--out schreibt ohne BOM", "bereinigte Datei ohne BOM")
         .replace(" (--encoding)", "")
+}
+
+/// Kurze Beschriftung einer Korrektur für die Seitenleiste.
+fn fix_label(fix: Fix) -> &'static str {
+    match fix {
+        Fix::Trailing => "Leere Felder am Ende entfernen",
+        Fix::Quotes => "Anführungszeichen maskieren",
+        Fix::Eol => "Zeilenende am Dateiende ergänzen",
+        Fix::Header => "Spaltennamen eindeutig machen",
+    }
 }
 
 /// Statuszeile unten im Fenster.
@@ -452,6 +469,21 @@ impl CsvLint {
                             this.check(cx);
                         })),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(theme::section_title("Automatische Korrekturen"))
+                    .children(Fix::ALL.into_iter().map(|fix| {
+                        checkbox(("fix", fix as usize), fix_label(fix), s.fixes.contains(fix))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let on = !this.settings.fixes.contains(fix);
+                                this.settings.fixes.set(fix, on);
+                                this.check(cx);
+                            }))
+                    })),
             )
             .child(self.render_columns(cx))
             .child(self.choice_group(
@@ -1099,6 +1131,13 @@ mod tests {
                 bom: "UTF-16LE",
                 read_as: Some("UTF-8"),
             }),
+            IssueKind::FinalLineBreak { added: false },
+            IssueKind::ColumnName {
+                column: 1,
+                name: String::new(),
+                problem: csvlint_core::fix::NameProblem::Empty,
+                renamed: None,
+            },
         ];
         for kind in kinds {
             let text = gui_wording(&kind.to_string());

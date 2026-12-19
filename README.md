@@ -62,6 +62,9 @@ csvlint daten.csv -d ";" -e latin1
 # nicht maskierte Trennzeichen in der Spalte "Beschreibung" reparieren,
 # Betrag und Datum auf ihren Typ prüfen
 csvlint daten.csv -t Beschreibung -c Betrag=zahl,Datum=datum -out sauber.csv
+
+# eindeutige Formfehler automatisch korrigieren
+csvlint daten.csv --fix all -out sauber.csv
 ```
 
 Lange Optionen funktionieren mit einem oder zwei Bindestrichen:
@@ -78,7 +81,8 @@ csvlint-gui daten.csv        # Datei direkt öffnen und prüfen
 
 - **Datei öffnen** über die Schaltfläche oder per Drag & Drop. Die Prüfung startet
   sofort; Kodierung, Trennzeichen und Zeilenenden werden erkannt.
-- **Einstellungen** links: Trennzeichen, Kodierung, Kopfzeile und Typprüfung.
+- **Einstellungen** links: Trennzeichen, Kodierung, Kopfzeile, Typprüfung und
+  automatische Korrekturen (wie `--fix`).
   Jede Änderung prüft die Datei sofort neu.
 - **Spalten:** „Freitext“ wählt die Spalte für die Reparatur nicht maskierter
   Trennzeichen (wie `--text-column`). Ein Klick auf den Typ schaltet durch
@@ -135,6 +139,7 @@ Spaltentypen:
 | `-t`, `--text-column <SPALTE>` | Freitext-Spalte (Name oder Nummer ab 1) für die Reparatur nicht maskierter Trennzeichen |
 | `--type-check` | Spaltentypen aus den Daten erkennen und prüfen |
 | `-c`, `--column-type <SPALTE=TYP>` | Spaltentyp vorgeben: `text`, `ganzzahl`, `zahl`, `datum`. Mehrfach oder kommagetrennt |
+| `-f`, `--fix <KORREKTUR>` | automatische Korrekturen: `trailing`, `quotes`, `eol`, `header` oder `all`. Mehrfach oder kommagetrennt, siehe [Automatische Korrekturen](#automatische-korrekturen) |
 | `--no-header` | die erste Zeile ist keine Kopfzeile |
 | `--max-record-lines <N>` | max. Zeilen eines mehrzeiligen Felds, bevor ein offenes `"` als Fehler gilt (Standard 100) |
 | `-h`, `--help` / `-V`, `--version` | Hilfe / Version |
@@ -159,6 +164,8 @@ csvlint import.csv -out import_sauber.csv -report pruefung.txt || echo "Bitte pr
 |---|---|---|
 | Feldanzahl weicht von der Kopfzeile ab | Fehler | nein |
 | `"` im maskierten Feld nicht verdoppelt, z.B. `"er sagte "nein""` | Fehler | nein |
+| … mit `--fix quotes` maskiert | Warnung | ja, korrigiert |
+| zu viele Felder, nur leere am Zeilenende, mit `--fix trailing` entfernt | Warnung | ja, korrigiert |
 | Anführungszeichen nicht geschlossen | Fehler | nein |
 | ungültige Zeichen für die Kodierung | Fehler | nein |
 | Zeichen in `--out-encoding` nicht darstellbar | Fehler | nein |
@@ -169,6 +176,8 @@ csvlint import.csv -out import_sauber.csv -report pruefung.txt || echo "Bitte pr
 | Zeilenenden nicht LF (CRLF, CR) – einmal pro Datei | Hinweis | ja, mit LF |
 | BOM am Dateianfang – einmal pro Datei | Hinweis | ja, ohne BOM |
 | BOM am Anfang einer späteren Zeile (z.B. aneinandergehängte Dateien) | Hinweis | ja, BOM entfernt |
+| letzte Zeile ohne Zeilenende | Hinweis | ja; mit `--fix eol` mit LF |
+| leerer oder doppelter Spaltenname in der Kopfzeile | Hinweis | ja; mit `--fix header` umbenannt |
 
 Ein nicht geschlossenes Anführungszeichen verschluckt nicht den Rest der Datei:
 Gemeldet wird nur die betroffene Zeile, die Prüfung setzt in der nächsten Zeile
@@ -216,6 +225,30 @@ zusammengeführt und maskiert; der Rest der Zeile bleibt unverändert:
 Das ist eine Heuristik. Hat eine Zeile aus einem anderen Grund zu viele Felder,
 würde sie ebenfalls „repariert“. Mit Typprüfung (`--type-check` oder `-c`) wird
 eine Reparatur nur übernommen, wenn danach alle Spalten zu ihrem Typ passen.
+
+### Automatische Korrekturen
+
+Mit `--fix` (in der GUI: „Automatische Korrekturen“) korrigiert csvlint
+eindeutige Formfehler, statt die Zeile zu verwerfen. Standardmäßig ist keine
+Korrektur aktiv.
+
+| Korrektur | vorher | nachher |
+|---|---|---|
+| `trailing` – leere Felder am Zeilenende entfernen | `1;Meier;5;` | `1;Meier;5` |
+| `quotes` – nicht verdoppelte `"` im maskierten Feld verdoppeln | `"er sagte "nein""` | `"er sagte ""nein"""` |
+| `eol` – fehlendes Zeilenende am Dateiende ergänzen | `3;c` (Dateiende) | `3;c` + LF |
+| `header` – leere und doppelte Spaltennamen eindeutig machen | `id;;Name;name` | `id;Spalte_2;Name;name_2` |
+
+- `trailing` entfernt nur leere Felder (auch `""`) und nur so viele, wie die
+  Zeile zu viel hat. Bleiben danach noch zu viele Felder, kann `--text-column`
+  den Rest reparieren.
+- `quotes` wird nur übernommen, wenn die Zeile danach sauber zerlegt werden
+  kann und die Feldanzahl stimmt.
+- Korrigierte Zeilen zählen als „repariert“ (Warnung, Exit-Code 1). Fehlendes
+  Zeilenende und Spaltennamen sind Hinweise.
+- Der Bericht zeigt immer die **Originalzeile**; geändert wird nur die
+  betroffene Stelle, der Rest bleibt byte-genau.
+- Die neuen Spaltennamen gelten auch für `-t` und `-c`.
 
 ### Spaltentypen
 

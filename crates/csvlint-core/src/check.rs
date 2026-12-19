@@ -24,6 +24,7 @@ use encoding_rs_io::DecodeReaderBytesBuilder;
 
 use crate::delimiter;
 use crate::encoding::{self, Detected, decode_lossy};
+use crate::fix::Fixes;
 use crate::output::OutWriter;
 use crate::records::{self, Item, RecordReader};
 use crate::types::{self, ColumnTypeSpec};
@@ -57,6 +58,8 @@ pub struct Options {
     pub type_check: bool,
     /// Vorgegebene Spaltentypen; haben Vorrang vor den erkannten.
     pub column_types: Vec<ColumnTypeSpec>,
+    /// Automatische Korrekturen (opt-in).
+    pub fixes: Fixes,
     /// Maximale Anzahl physischer Zeilen eines Datensatzes.
     pub max_record_lines: usize,
 }
@@ -74,6 +77,7 @@ impl Options {
             has_header: true,
             type_check: false,
             column_types: Vec::new(),
+            fixes: Fixes::default(),
             max_record_lines: DEFAULT_MAX_RECORD_LINES,
         }
     }
@@ -315,6 +319,7 @@ fn run_inner(
             bom: bom.name(),
             read_as: detected.bom_mismatch().then(|| source.name()),
         }),
+        fixes: opts.fixes,
     };
     control.start(Phase::Validating);
     let records = open_records()?;

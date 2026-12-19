@@ -366,3 +366,62 @@ fn no_report_file_is_left_behind_on_runtime_errors() {
     assert_eq!(o.status.code(), Some(2));
     assert!(!report.exists(), "leere Berichtsdatei angelegt");
 }
+
+#[test]
+fn fixes_repair_low_risk_problems() {
+    let dir = tmp("fix");
+    let input = dir.join("in.csv");
+    let out = dir.join("out.csv");
+    fs::write(
+        &input,
+        "id;;Name;name\n1;a;Meier;x;\n2;b;\"er sagte \"nein\"\";y\n3;c;d;e",
+    )
+    .unwrap();
+
+    // ohne --fix: zwei fehlerhafte Zeilen, Hinweise auf die Korrekturen
+    let o = csvlint(&[input.as_os_str(), "-out".as_ref(), out.as_os_str()]);
+    assert_eq!(o.status.code(), Some(1));
+    let text = stdout(&o);
+    assert!(text.contains("(Korrektur: --fix header)"), "{text}");
+    assert!(text.contains("(Korrektur: --fix eol)"), "{text}");
+    assert_eq!(fs::read(&out).unwrap(), b"id;;Name;name\n3;c;d;e");
+
+    // einzeln und per Komma kombinierbar, auch in Ein-Strich-Schreibweise
+    let o = csvlint(&[
+        input.as_os_str(),
+        "-out".as_ref(),
+        out.as_os_str(),
+        "-fix".as_ref(),
+        "trailing,quotes".as_ref(),
+        "--fix".as_ref(),
+        "eol".as_ref(),
+        "-f".as_ref(),
+        "header".as_ref(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "Korrekturen sind Warnungen: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let text = stdout(&o);
+    assert!(text.contains("umbenannt in 'Spalte_2'"), "{text}");
+    assert!(text.contains("umbenannt in 'name_2'"), "{text}");
+    assert!(
+        text.contains("leeres Feld am Zeilenende entfernt"),
+        "{text}"
+    );
+    assert!(text.contains("Anführungszeichen maskiert"), "{text}");
+    assert!(text.contains("Zeilenende ergänzt"), "{text}");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "id;Spalte_2;Name;name_2\n1;a;Meier;x\n2;b;\"er sagte \"\"nein\"\"\";y\n3;c;d;e\n"
+    );
+
+    // all = alles; unbekannte Namen werden abgelehnt
+    let o = csvlint(&[input.as_os_str(), "--fix=all".as_ref()]);
+    assert!(stdout(&o).contains("Zeilenende ergänzt"));
+    let o = csvlint(&[input.as_os_str(), "--fix".as_ref(), "bla".as_ref()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unbekannte Korrektur"));
+}

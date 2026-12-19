@@ -1,5 +1,7 @@
-//! Prüfung der Datensätze und Reparatur nicht maskierter Trennzeichen.
+//! Prüfung der Datensätze, Reparatur nicht maskierter Trennzeichen und
+//! automatische Korrekturen (`--fix`).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{BufRead, Write};
 
@@ -7,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use encoding_rs::Encoding;
 
 use crate::encoding::{decode_lossy, decode_strict};
+use crate::fix::{self, Fixes, NameProblem};
 use crate::output::OutWriter;
 use crate::parse::{Parsed, parse, strip_eol};
 use crate::records::{EolStats, Item, RecordReader};
@@ -28,6 +31,8 @@ pub struct Config {
     pub column_types: Vec<ColumnTypeSpec>,
     /// BOM am Dateianfang (bereits übersprungen), für den Bericht.
     pub file_bom: Option<FileBom>,
+    /// Eingeschaltete automatische Korrekturen (`--fix`).
+    pub fixes: Fixes,
 }
 
 /// BOM am Dateianfang.
@@ -104,6 +109,20 @@ pub enum IssueKind {
     FileBom(FileBom),
     /// BOM (U+FEFF) am Anfang einer späteren Zeile, wurde entfernt.
     StrayBom,
+    /// Leere Felder am Zeilenende entfernt (`--fix trailing`).
+    TrailingFieldsRemoved { removed: usize },
+    /// Nicht verdoppelte Anführungszeichen maskiert (`--fix quotes`).
+    QuotesEscaped,
+    /// Letzte Zeile ohne Zeilenende; `added`, wenn `--fix eol` es ergänzt hat.
+    FinalLineBreak { added: bool },
+    /// Leerer oder doppelter Spaltenname in der Kopfzeile; `renamed` ist der
+    /// neue Name, wenn `--fix header` aktiv ist.
+    ColumnName {
+        column: usize,
+        name: String,
+        problem: NameProblem,
+        renamed: Option<String>,
+    },
 }
 
 impl IssueKind {
@@ -113,8 +132,14 @@ impl IssueKind {
             IssueKind::EmptyLine
             | IssueKind::LineEndings { .. }
             | IssueKind::FileBom(_)
-            | IssueKind::StrayBom => Severity::Info,
-            IssueKind::Repaired { .. } | IssueKind::TypeMismatch { .. } => Severity::Warning,
+            | IssueKind::StrayBom
+            | IssueKind::FinalLineBreak { .. }
+            | IssueKind::ColumnName { .. } => Severity::Info,
+            // korrigierte Datensätze: Zeile bleibt, Exit-Code 1 wie bei --text-column
+            IssueKind::Repaired { .. }
+            | IssueKind::TrailingFieldsRemoved { .. }
+            | IssueKind::QuotesEscaped
+            | IssueKind::TypeMismatch { .. } => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -198,6 +223,40 @@ impl fmt::Display for IssueKind {
                 "Byte-Order-Mark (U+FEFF) am Zeilenanfang entfernt \
                  (evtl. aneinandergehängte Dateien)"
             ),
+            IssueKind::TrailingFieldsRemoved { removed: 1 } => {
+                write!(f, "leeres Feld am Zeilenende entfernt")
+            }
+            IssueKind::TrailingFieldsRemoved { removed } => {
+                write!(f, "{removed} leere Felder am Zeilenende entfernt")
+            }
+            IssueKind::QuotesEscaped => {
+                write!(f, "nicht verdoppelte Anführungszeichen maskiert")
+            }
+            IssueKind::FinalLineBreak { added: true } => {
+                write!(f, "letzte Zeile ohne Zeilenende; Zeilenende ergänzt")
+            }
+            IssueKind::FinalLineBreak { added: false } => {
+                write!(f, "letzte Zeile ohne Zeilenende (Korrektur: --fix eol)")
+            }
+            IssueKind::ColumnName {
+                column,
+                name,
+                problem,
+                renamed,
+            } => {
+                match problem {
+                    NameProblem::Empty => write!(f, "Spalte {} hat keinen Namen", column + 1)?,
+                    NameProblem::Duplicate => write!(
+                        f,
+                        "Spaltenname '{name}' in Spalte {} kommt mehrfach vor",
+                        column + 1
+                    )?,
+                }
+                match renamed {
+                    Some(new) => write!(f, "; umbenannt in '{new}'"),
+                    None => write!(f, " (Korrektur: --fix header)"),
+                }
+            }
         }
     }
 }
@@ -390,20 +449,51 @@ pub fn validate<R: BufRead, W: Write>(
         if std::mem::take(&mut header_pending) {
             // Kopfzeile: legt Feldanzahl, Spaltennamen, Freitext-Spalte und Typen fest.
             let content = strip_eol(&raw);
-            let names = parsed
+            let mut names: Vec<String> = parsed
                 .fields
                 .iter()
                 .map(|f| field_value(config.encoding, content, f).trim().to_string())
                 .collect();
-            schema = Some(Schema::resolve(config, names, parsed.fields.len())?);
             summary.header_errors += errors.len() as u64;
             for kind in errors {
                 report(line, kind, &raw)?;
             }
+
+            // leere und doppelte Spaltennamen
+            let problems = fix::name_problems(&names);
+            let mut header: Cow<[u8]> = Cow::Borrowed(&raw);
+            if config.fixes.header && !problems.is_empty() {
+                let renames: Vec<(usize, String)> =
+                    problems.iter().map(|(i, _, n)| (*i, n.clone())).collect();
+                if let Some(fixed) =
+                    fix::rename_header(&raw, &parsed, config.encoding, config.delimiter, &renames)
+                {
+                    header = Cow::Owned(fixed);
+                }
+            }
+            let renamed = matches!(header, Cow::Owned(_));
+            for (column, problem, new_name) in problems {
+                report(
+                    line,
+                    IssueKind::ColumnName {
+                        column,
+                        name: names[column].clone(),
+                        problem,
+                        renamed: renamed.then(|| new_name.clone()),
+                    },
+                    &raw,
+                )?;
+                if renamed {
+                    names[column] = new_name;
+                }
+            }
+
+            schema = Some(Schema::resolve(config, names, parsed.fields.len())?);
+            let header = add_final_eol(config, line, header, &raw, &mut report)?;
             write_out(
                 &mut out,
                 line,
-                &raw,
+                &header,
                 &mut summary.header_errors,
                 &mut report,
             )?;
@@ -411,18 +501,52 @@ pub fn validate<R: BufRead, W: Write>(
         }
 
         summary.records += 1;
-        let found = parsed.fields.len();
         if schema.is_none() {
             // ohne Kopfzeile legt der erste Datensatz die Feldanzahl fest
-            schema = Some(Schema::resolve(config, Vec::new(), found)?);
+            schema = Some(Schema::resolve(config, Vec::new(), parsed.fields.len())?);
         }
         let schema = schema.as_ref().expect("Schema ist gesetzt");
         let expected = schema.expected;
         let mut repaired = None;
         let mut warnings = Vec::new();
 
+        // Automatische Korrekturen (opt-in) vor der Prüfung der Feldanzahl.
+        // `cur`/`cur_parsed` sind der ggf. korrigierte Datensatz; gemeldet wird
+        // immer die Originalzeile.
+        let mut cur: Cow<[u8]> = Cow::Borrowed(&raw);
+        let mut cur_parsed: Cow<Parsed> = Cow::Borrowed(&parsed);
+        let mut fixes = Vec::new();
+        let encoding_ok = !errors
+            .iter()
+            .any(|e| matches!(e, IssueKind::InvalidEncoding { .. }));
+        if config.fixes.quotes
+            && encoding_ok
+            && !parsed.quote_errors.is_empty()
+            && let Some(fixed) = fix::escape_quotes(&raw, config.delimiter)
+        {
+            cur_parsed = Cow::Owned(parse(strip_eol(&fixed), config.delimiter));
+            cur = Cow::Owned(fixed);
+            errors.retain(|e| !matches!(e, IssueKind::MalformedQuote { .. }));
+            fixes.push(IssueKind::QuotesEscaped);
+        }
+        if config.fixes.trailing
+            && errors.is_empty()
+            && cur_parsed.fields.len() > expected
+            && let Some(fixed) = fix::trim_trailing_empty(&cur, &cur_parsed, expected)
+        {
+            let trimmed = parse(strip_eol(&fixed), config.delimiter);
+            fixes.push(IssueKind::TrailingFieldsRemoved {
+                removed: cur_parsed.fields.len() - trimmed.fields.len(),
+            });
+            cur_parsed = Cow::Owned(trimmed);
+            cur = Cow::Owned(fixed);
+        }
+        let found = cur_parsed.fields.len();
+        // Meldungen nennen die Feldanzahl der Originalzeile
+        let found_orig = parsed.fields.len();
+
         if found == expected {
-            for (i, value) in schema.type_mismatches(config.encoding, &raw, &parsed, None) {
+            for (i, value) in schema.type_mismatches(config.encoding, &cur, &cur_parsed, None) {
                 warnings.push(IssueKind::TypeMismatch {
                     column: schema.label(i),
                     value,
@@ -432,7 +556,7 @@ pub fn validate<R: BufRead, W: Write>(
         } else if let Some(col) = schema
             .text_col
             .filter(|_| found > expected && errors.is_empty())
-            && let Some(fixed) = repair(&raw, &parsed, col, expected)
+            && let Some(fixed) = repair(&cur, &cur_parsed, col, expected)
         {
             // Reparatur nur übernehmen, wenn danach alle Spaltentypen passen.
             let reparsed = parse(strip_eol(&fixed), config.delimiter);
@@ -450,7 +574,7 @@ pub fn validate<R: BufRead, W: Write>(
                 }
                 Some((i, value)) => errors.push(IssueKind::RepairRejected {
                     expected,
-                    found,
+                    found: found_orig,
                     text_column: schema.label(col),
                     column: schema.label(i),
                     value,
@@ -458,7 +582,10 @@ pub fn validate<R: BufRead, W: Write>(
                 }),
             }
         } else {
-            errors.push(IssueKind::FieldCount { expected, found });
+            errors.push(IssueKind::FieldCount {
+                expected,
+                found: found_orig,
+            });
         }
 
         if !errors.is_empty() {
@@ -472,14 +599,19 @@ pub fn validate<R: BufRead, W: Write>(
         let has_type_warning = warnings
             .iter()
             .any(|w| matches!(w, IssueKind::TypeMismatch { .. }));
-        for kind in warnings {
+        // Korrekturen erst melden, wenn der Datensatz übernommen wird
+        let is_repaired = repaired.is_some() || !fixes.is_empty();
+        for kind in fixes.into_iter().chain(warnings) {
             report(line, kind, &raw)?;
         }
 
-        let is_repaired = repaired.is_some();
-        let raw = repaired.unwrap_or(raw);
+        let record = match repaired {
+            Some(fixed) => Cow::Owned(fixed),
+            None => cur,
+        };
+        let record = add_final_eol(config, line, record, &raw, &mut report)?;
         let mut failed = 0;
-        write_out(&mut out, line, &raw, &mut failed, &mut report)?;
+        write_out(&mut out, line, &record, &mut failed, &mut report)?;
         if failed > 0 {
             summary.invalid += 1;
         } else if is_repaired {
@@ -517,6 +649,32 @@ pub fn validate<R: BufRead, W: Write>(
             .collect();
     }
     Ok(summary)
+}
+
+/// Letzte Zeile ohne Zeilenende: als Hinweis melden und mit `--fix eol` ein
+/// LF anhängen. Nur der letzte Datensatz einer Datei kann ohne Zeilenende sein.
+fn add_final_eol<'a>(
+    config: &Config,
+    line: u64,
+    record: Cow<'a, [u8]>,
+    raw: &[u8],
+    report: &mut impl FnMut(u64, IssueKind, &[u8]) -> Result<()>,
+) -> Result<Cow<'a, [u8]>> {
+    let Some(fixed) = fix::add_final_eol(&record) else {
+        return Ok(record);
+    };
+    report(
+        line,
+        IssueKind::FinalLineBreak {
+            added: config.fixes.eol,
+        },
+        raw,
+    )?;
+    Ok(if config.fixes.eol {
+        Cow::Owned(fixed)
+    } else {
+        record
+    })
 }
 
 /// Schreibt einen Datensatz in die Ausgabedatei, falls gewünscht. Ist er in der
@@ -643,6 +801,7 @@ mod tests {
             inferred_types: Vec::new(),
             column_types: Vec::new(),
             file_bom: None,
+            fixes: Fixes::default(),
         }
     }
 
@@ -1102,5 +1261,145 @@ mod tests {
         let r = run_with("\u{feff}id;b\n1;2\n".as_bytes(), cfg).unwrap();
         assert_eq!(kinds(&r), [(1, IssueKind::StrayBom)]);
         assert_eq!(r.summary.columns[0].label, "'id'");
+    }
+
+    fn run_fixing(data: &str, fixes: Fixes) -> Run {
+        run_with(data.as_bytes(), Config { fixes, ..config() }).unwrap()
+    }
+
+    #[test]
+    fn fixes_are_off_by_default() {
+        let r = run("id;;id\n1;2;3;\n4;\"a \"b\" c\";6");
+        assert_eq!(r.summary.invalid, 2);
+        assert_eq!(r.out, b"id;;id\n");
+        let k = kinds(&r);
+        assert!(k.contains(&(
+            1,
+            IssueKind::ColumnName {
+                column: 1,
+                name: String::new(),
+                problem: NameProblem::Empty,
+                renamed: None
+            }
+        )));
+        assert!(k.contains(&(
+            2,
+            IssueKind::FieldCount {
+                expected: 3,
+                found: 4
+            }
+        )));
+    }
+
+    #[test]
+    fn trailing_empty_fields_are_removed() {
+        let fixes = Fixes {
+            trailing: true,
+            ..Fixes::default()
+        };
+        let r = run_fixing("a;b\n1;2;\n3;4;;\"\"\r\n5;6;x\n", fixes);
+        assert_eq!(r.summary.repaired, 2);
+        assert_eq!(r.summary.invalid, 1);
+        assert!(!r.summary.is_clean());
+        assert_eq!(
+            kinds(&r)[..2],
+            [
+                (2, IssueKind::TrailingFieldsRemoved { removed: 1 }),
+                (3, IssueKind::TrailingFieldsRemoved { removed: 2 }),
+            ]
+        );
+        assert_eq!(r.issues[0].kind.severity(), Severity::Warning);
+        // Bericht zeigt die Originalzeile
+        assert_eq!(r.issues[0].content, "1;2;");
+        assert_eq!(r.out, b"a;b\n1;2\n3;4\n");
+    }
+
+    #[test]
+    fn unescaped_quotes_are_doubled() {
+        let fixes = Fixes {
+            quotes: true,
+            ..Fixes::default()
+        };
+        let r = run_fixing("a;b\n1;\"er sagte \"nein\"\"\n2;\"offen \"x;y\n", fixes);
+        assert_eq!(r.summary.repaired, 1);
+        assert_eq!(r.summary.invalid, 1);
+        assert_eq!(kinds(&r)[0], (2, IssueKind::QuotesEscaped));
+        assert!(matches!(kinds(&r)[1].1, IssueKind::MalformedQuote { .. }));
+        assert_eq!(r.out, b"a;b\n1;\"er sagte \"\"nein\"\"\"\n");
+    }
+
+    #[test]
+    fn fixes_combine_with_text_column_repair() {
+        let cfg = Config {
+            text_column: Some("2".into()),
+            fixes: Fixes::ALL,
+            ..config()
+        };
+        let r = run_with(b"a;b;c\n1;x;y;3;;\n", cfg).unwrap();
+        assert_eq!(r.summary.repaired, 1);
+        assert_eq!(r.out, b"a;b;c\n1;\"x;y\";3\n");
+    }
+
+    #[test]
+    fn final_line_break_is_reported_and_added() {
+        let r = run("a;b\n1;2");
+        assert_eq!(kinds(&r), [(2, IssueKind::FinalLineBreak { added: false })]);
+        assert!(r.summary.is_clean(), "nur ein Hinweis");
+        assert_eq!(r.out, b"a;b\n1;2");
+
+        let fixes = Fixes {
+            eol: true,
+            ..Fixes::default()
+        };
+        let r = run_fixing("a;b\n1;2", fixes);
+        assert_eq!(kinds(&r), [(2, IssueKind::FinalLineBreak { added: true })]);
+        assert_eq!(r.summary.valid, 1);
+        assert_eq!(r.out, b"a;b\n1;2\n");
+        // auch eine Datei, die nur aus der Kopfzeile besteht
+        assert_eq!(run_fixing("a;b", fixes).out, b"a;b\n");
+        // fehlerhafte letzte Zeile: kein Hinweis, sie entfällt ohnehin
+        let r = run_fixing("a;b\n1", fixes);
+        assert_eq!(r.out, b"a;b\n");
+        assert_eq!(r.issues.len(), 1);
+    }
+
+    #[test]
+    fn column_names_are_made_unique() {
+        let fixes = Fixes {
+            header: true,
+            ..Fixes::default()
+        };
+        let cfg = Config {
+            text_column: Some("id_2".into()),
+            fixes,
+            ..config()
+        };
+        let r = run_with(b"id;;ID\r\n1;x;y;z\r\n", cfg).unwrap();
+        assert_eq!(
+            kinds(&r)[..2],
+            [
+                (
+                    1,
+                    IssueKind::ColumnName {
+                        column: 1,
+                        name: String::new(),
+                        problem: NameProblem::Empty,
+                        renamed: Some("Spalte_2".into())
+                    }
+                ),
+                (
+                    1,
+                    IssueKind::ColumnName {
+                        column: 2,
+                        name: "ID".into(),
+                        problem: NameProblem::Duplicate,
+                        renamed: Some("ID_2".into())
+                    }
+                ),
+            ]
+        );
+        assert_eq!(r.issues[0].kind.severity(), Severity::Info);
+        // die neuen Namen sind für --text-column nutzbar
+        assert_eq!(r.out, b"id;Spalte_2;ID_2\n1;x;\"y;z\"\n");
     }
 }

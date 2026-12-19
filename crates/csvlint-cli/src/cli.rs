@@ -10,6 +10,7 @@ use csvlint_core::Options;
 use csvlint_core::check::DEFAULT_MAX_RECORD_LINES;
 use csvlint_core::delimiter::parse_delimiter;
 use csvlint_core::encoding::parse_encoding;
+use csvlint_core::fix::{Fixes, combine, parse_fixes};
 use csvlint_core::types::{ColumnTypeSpec, parse_column_type_spec};
 
 /// Validiert eine CSV-Datei und meldet fehlerhafte Zeilen.
@@ -70,6 +71,21 @@ pub struct Cli {
     )]
     pub column_type: Vec<ColumnTypeSpec>,
 
+    /// Automatische Korrekturen einschalten (mehrfach angebbar oder durch Komma
+    /// getrennt): trailing = leere Felder am Zeilenende entfernen, quotes = nicht
+    /// verdoppelte Anführungszeichen in maskierten Feldern verdoppeln, eol =
+    /// fehlendes Zeilenende am Dateiende ergänzen, header = leere und doppelte
+    /// Spaltennamen eindeutig machen, all = alle. Korrigierte Datensätze werden
+    /// als Warnung gemeldet und in --out übernommen.
+    #[arg(
+        short = 'f',
+        long,
+        value_name = "KORREKTUR",
+        value_delimiter = ',',
+        value_parser = parse_fixes
+    )]
+    pub fix: Vec<Fixes>,
+
     /// Maximale Anzahl physischer Zeilen eines Datensatzes (mehrzeilige Felder in
     /// Anführungszeichen). Wird sie überschritten, gilt das Anführungszeichen als
     /// nicht geschlossen und die Prüfung setzt in der nächsten Zeile wieder auf.
@@ -90,6 +106,7 @@ impl Cli {
             has_header: !self.no_header,
             type_check: self.type_check,
             column_types: self.column_type.clone(),
+            fixes: combine(&self.fix),
             max_record_lines: self.max_record_lines,
         }
     }
@@ -99,7 +116,7 @@ impl Cli {
 ///
 /// clap würde `-out` sonst als Kurzoption `-o` mit dem Wert `ut` lesen.
 pub fn normalize_args<I: IntoIterator<Item = OsString>>(args: I) -> Vec<OsString> {
-    const LONG: [&str; 10] = [
+    const LONG: [&str; 11] = [
         "out",
         "report",
         "delimiter",
@@ -110,6 +127,7 @@ pub fn normalize_args<I: IntoIterator<Item = OsString>>(args: I) -> Vec<OsString
         "type-check",
         "column-type",
         "max-record-lines",
+        "fix",
     ];
     args.into_iter()
         .map(|arg| {

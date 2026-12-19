@@ -8,7 +8,7 @@ und optional eine bereinigte Kopie schreibt.
 ```
 csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <KODIERUNG>]]
                 [-report <DATEI>] [-t <SPALTE>] [--type-check] [-c <SPALTE=TYP>]... [--no-header]
-                [--max-record-lines N]
+                [-f <KORREKTUR>]... [--max-record-lines N]
 ```
 
 | Parameter | Bedeutung |
@@ -23,6 +23,7 @@ csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <K
 | `--no-header` | erste Zeile ist keine Kopfzeile |
 | `--type-check` | Spaltentypen aus den Daten erkennen und prüfen (opt-in) |
 | `-c`, `--column-type` | Spaltentyp vorgeben, z.B. `Betrag=zahl` (mehrfach oder kommagetrennt) |
+| `-f`, `--fix` | automatische Korrekturen (opt-in): `trailing`, `quotes`, `eol`, `header`, `all`; siehe „Automatische Korrekturen“ |
 | `--max-record-lines` | max. physische Zeilen eines Datensatzes (Standard 100), siehe „Wiederaufsetzen“ |
 
 Alle langen Optionen funktionieren auch mit einem Bindestrich (`-out`, `-report`,
@@ -49,7 +50,9 @@ crates/
       records.rs           physische Zeilen → Datensätze (mehrzeilige Felder, leere Zeilen,
                            Wiederaufsetzen, Zeilenenden zählen, BOM am Zeilenanfang entfernen)
       types.rs             Spaltentypen: Vorgaben parsen, lernen (1. Durchlauf), Werte prüfen
-      validator.rs         Prüfungen, Reparatur der Freitext-Spalte (2. Durchlauf)
+      fix.rs               automatische Korrekturen (--fix): leere Felder am Ende, Anführungs-
+                           zeichen, Zeilenende am Dateiende, eindeutige Spaltennamen
+      validator.rs         Prüfungen, Reparatur der Freitext-Spalte, Korrekturen (2. Durchlauf)
       output.rs            bereinigte Datei: Originalbytes oder umkodiert, LF, ohne BOM
       report.rs            Textbericht und Zusammenfassung
   csvlint-cli/              Kommandozeile (Binary `csvlint`)
@@ -146,6 +149,9 @@ Nicht darstellbare Zeichen → Zeile wird als Fehler gemeldet und nicht geschrie
 | Zeilenenden nicht LF (CRLF, CR) – **einmal pro Datei** | Hinweis | ja, mit LF |
 | BOM am Dateianfang (auch: passt nicht zu `--encoding`) – einmal pro Datei | Hinweis | ja, ohne BOM |
 | BOM (U+FEFF) am Anfang einer späteren Zeile | Hinweis | ja, BOM entfernt |
+| letzte Zeile ohne Zeilenende | Hinweis | ja; mit `--fix eol` mit LF |
+| leerer/doppelter Spaltenname in der Kopfzeile | Hinweis | ja; mit `--fix header` umbenannt |
+| mit `--fix trailing` / `--fix quotes` korrigiert | Warnung | ja, korrigiert |
 
 ### Nicht maskierte Trennzeichen in Freitext
 Ohne `--text-column`: Zeilen mit zu vielen Feldern werden mit dem Hinweis auf ein
@@ -161,6 +167,23 @@ Ist die Typprüfung aktiv, wird die Reparatur nur übernommen, wenn danach alle
 typisierten Spalten (außer der Freitext-Spalte) zum Spaltentyp passen. Sonst ist
 die Zeile ein Fehler mit Begründung, z.B. „'viele' in Spalte 'Betrag' ist kein
 Wert vom Typ Zahl“. Ohne Typprüfung wird jede Reparatur übernommen.
+
+### Automatische Korrekturen (`--fix`, opt-in)
+Nur eindeutige, risikoarme Fälle (`fix.rs`); jede Korrektur ändert nur die
+betroffene Stelle, der Bericht zeigt die Originalzeile.
+
+- `trailing`: leere Felder (auch `""`) am Zeilenende entfernen, höchstens so
+  viele, wie die Zeile zu viel hat. Läuft vor der Freitext-Reparatur.
+- `quotes`: im maskierten Feld schließt `"` nur vor Trennzeichen/Zeilenende;
+  jedes andere einzelne `"` wird verdoppelt. Nur übernommen, wenn die Zeile
+  danach fehlerfrei zerlegt wird.
+- `eol`: LF an die letzte Zeile anhängen. Ohne `--fix eol` wird das fehlende
+  Zeilenende als Hinweis gemeldet.
+- `header`: leere Namen → `Spalte_N`, doppelte (Groß-/Kleinschreibung egal) →
+  `Name_2`, `Name_3` …, ohne Kollision mit vorhandenen Namen. Die neuen Namen
+  gelten für `--text-column`/`--column-type`. Ohne `--fix header` ein Hinweis.
+- Korrigierte Datensätze zählen als „repariert“ (Warnung, Exit-Code 1);
+  Korrekturen werden nur gemeldet, wenn der Datensatz übernommen wird.
 
 ### Spaltentypen (opt-in)
 Standardmäßig werden keine Typen geprüft. Aktivieren lässt sich die Prüfung auf
@@ -284,7 +307,6 @@ git push origin main v0.2.0
    - Freitext-Spalte automatisch bestimmen: die Text-Spalte, bei der die
      Reparatur als einzige typkonsistent ist
    - weitere Typen: Wahrheitswert, Betrag mit Währung/Prozent
-   - doppelte/leere Spaltennamen in der Kopfzeile
 5. **Qualität & Auslieferung** ✅ – Release-Builds Windows/Linux, v0.1.0,
    CI und Release-Workflow (GitHub Actions)
 6. **Modularisierung** ✅ – Cargo-Workspace mit `csvlint-core` (Bibliothek mit
@@ -292,6 +314,9 @@ git push origin main v0.2.0
 7. **GUI mit gpui** ✅ – Crate `csvlint-gui`: Datei öffnen (auch Drag & Drop),
    Einstellungen, Spalten mit Freitext/Typ, Befundliste mit Filter und Details,
    Fortschritt, Abbrechen, bereinigte Datei und Bericht speichern
+7b. **Automatische Korrekturen** ✅ – `--fix trailing|quotes|eol|header|all`,
+   Hinweise auf fehlendes Zeilenende und leere/doppelte Spaltennamen;
+   in der GUI als Kontrollkästchen
 8. **GUI-Ausbau (optional)** – Tastaturkürzel, freie Eingabe von Trennzeichen,
    Einstellungen merken, zuletzt geöffnete Dateien, Vorschau der Datei
 
@@ -307,6 +332,8 @@ git push origin main v0.2.0
   sie immer in LF um. Das ersetzt für Zeilenenden die byte-genaue Übernahme.
 - `--out` wird immer ohne BOM geschrieben, auch bei `--out-encoding utf16`.
   BOMs sind Hinweise.
+- Automatische Korrekturen sind opt-in (`--fix`) und auf eindeutige Fälle
+  beschränkt; korrigierte Zeilen führen wie Reparaturen zu Exit-Code 1.
 - Zeilenenden und BOM sind nur Hinweise (Exit-Code bleibt 0): Es sind
   Formatfragen, die `--out` ohnehin bereinigt; typische Excel-/Windows-CSVs
   gelten damit nicht als fehlerhaft.
@@ -323,8 +350,6 @@ git push origin main v0.2.0
   und nicht als Fehler gemeldet.
 - Shift_JIS u.ä. werden byteweise verarbeitet; `|` als Trennzeichen kann dort
   im zweiten Byte eines Zeichens vorkommen.
-- Eine fehlende Zeilenende-Markierung in der letzten Zeile wird weder gemeldet
-  noch in `--out` ergänzt.
 - Bei LF/CRLF-Dateien bleibt ein einzelnes `\r` mitten in einer Zeile unverändert
   und wird nicht gemeldet.
 - UTF-16-Ausgabe ohne BOM: Programme ohne Erkennung (z.B. Excel) lesen sie evtl.

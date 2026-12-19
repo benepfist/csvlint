@@ -27,6 +27,7 @@
 pub mod check;
 pub mod delimiter;
 pub mod encoding;
+pub mod fix;
 pub mod output;
 pub mod parse;
 pub mod records;
@@ -37,5 +38,6 @@ pub mod validator;
 pub use check::{
     Cancelled, Control, FileInfo, Options, Outcome, Phase, Progress, RunInfo, inspect, run,
 };
+pub use fix::{Fix, Fixes};
 pub use types::{ColumnType, ColumnTypeSpec};
 pub use validator::{ColumnInfo, Issue, IssueKind, Severity, Summary};
