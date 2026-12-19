@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=csvlint
+GenericName=CSV-Prüfung
+Comment=CSV-Dateien prüfen, Fehler anzeigen und bereinigt speichern
+Exec=csvlint-gui %f
+Icon=csvlint
+Terminal=false
+Categories=Utility;TextTools;
+MimeType=text/csv;text/comma-separated-values;text/tab-separated-values;
+Keywords=CSV;Prüfen;Validieren;Bereinigen;
+StartupWMClass=csvlint

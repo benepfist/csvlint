@@ -917,6 +917,7 @@ dependencies = [
  "anyhow",
  "clap",
  "csvlint-core",
+ "embed-resource",
 ]
 
 [[package]]
@@ -934,6 +935,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "csvlint-core",
+ "embed-resource",
  "gpui",
  "gpui_platform",
 ]

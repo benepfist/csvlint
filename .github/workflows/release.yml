@@ -38,7 +38,7 @@ jobs:
             bins: csvlint.exe csvlint-gui.exe
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -77,6 +77,10 @@ jobs:
             cp "target/${TARGET}/release/${bin}" "dist/$name/"
           done
           cp README.md PLAN.md "dist/$name/"
+          # Linux-GUI: Starter und Icon für das Anwendungsmenü
+          if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
+            cp assets/csvlint.desktop assets/csvlint.png assets/csvlint.svg "dist/$name/"
+          fi
           cd dist
           if [ "$RUNNER_OS" = "Windows" ]; then
             7z a -tzip "$name.zip" "$name" > /dev/null
@@ -88,7 +92,7 @@ jobs:
           rm -r "$name"
           ls -l
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}-${{ matrix.target }}
           path: dist/*
@@ -101,7 +105,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

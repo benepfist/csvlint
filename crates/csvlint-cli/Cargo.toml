@@ -13,3 +13,6 @@ path = "src/main.rs"
 csvlint-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true

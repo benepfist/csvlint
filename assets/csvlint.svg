@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- csvlint: rostfarbene Krabbe mit Monokel, liest eine Liste (eigene Zeichnung) -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Beine und Arme -->
+    <g stroke="#7a2a0a" stroke-width="16">
+      <path d="M52 140 L22 128 L12 152"/><path d="M48 158 L16 160 L8 186"/><path d="M58 176 L30 190 L26 214"/>
+      <path d="M204 140 L234 128 L244 152"/><path d="M208 158 L240 160 L248 186"/><path d="M198 176 L226 190 L230 214"/>
+      <path d="M70 108 L62 114"/><path d="M186 108 L194 114"/>
+    </g>
+    <g stroke="#e0601f" stroke-width="8">
+      <path d="M52 140 L22 128 L12 152"/><path d="M48 158 L16 160 L8 186"/><path d="M58 176 L30 190 L26 214"/>
+      <path d="M204 140 L234 128 L244 152"/><path d="M208 158 L240 160 L248 186"/><path d="M198 176 L226 190 L230 214"/>
+      <path d="M70 108 L62 114"/><path d="M186 108 L194 114"/>
+    </g>
+    <!-- Augenstiele -->
+    <path d="M112 92 L104 60 M144 92 L152 60" stroke="#7a2a0a" stroke-width="12"/>
+    <path d="M112 92 L104 60 M144 92 L152 60" stroke="#e0601f" stroke-width="5"/>
+  </g>
+  <!-- Körper -->
+  <ellipse cx="128" cy="140" rx="88" ry="54" fill="#e0601f" stroke="#7a2a0a" stroke-width="6"/>
+  <ellipse cx="96" cy="112" rx="24" ry="9" fill="#f59a62" opacity="0.7"/>
+  <!-- Liste -->
+  <g transform="rotate(-3 128 176)">
+    <rect x="80" y="116" width="96" height="120" rx="5" fill="#fffdf5" stroke="#4b5563" stroke-width="3.5"/>
+    <path d="M92 132 H164" stroke="#4b5563" stroke-width="6" stroke-linecap="round"/>
+    <g stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M90 154 L95 159 L103 149" stroke="#1e7b34" stroke-width="4"/><path d="M112 154 H164" stroke="#9aa3ad" stroke-width="4"/>
+      <path d="M90 176 L95 181 L103 171" stroke="#1e7b34" stroke-width="4"/><path d="M112 176 H158" stroke="#9aa3ad" stroke-width="4"/>
+      <path d="M91 193 L101 203 M101 193 L91 203" stroke="#c0281f" stroke-width="4"/><path d="M112 198 H164" stroke="#c0281f" stroke-width="4" opacity="0.55"/>
+      <path d="M90 220 L95 225 L103 215" stroke="#1e7b34" stroke-width="4"/><path d="M112 220 H150" stroke="#9aa3ad" stroke-width="4"/>
+    </g>
+  </g>
+  <!-- Scheren halten die Liste -->
+  <path d="M88.7 129.1 A28 28 0 1 1 88.7 102.9 L64 116 Z" fill="#e0601f" stroke="#7a2a0a" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M167.3 129.1 A28 28 0 1 0 167.3 102.9 L192 116 Z" fill="#e0601f" stroke="#7a2a0a" stroke-width="6" stroke-linejoin="round"/>
+  <!-- Augen, Blick nach unten auf die Liste -->
+  <circle cx="104" cy="44" r="15" fill="#ffffff" stroke="#7a2a0a" stroke-width="4"/>
+  <circle cx="152" cy="44" r="15" fill="#ffffff" stroke="#7a2a0a" stroke-width="4"/>
+  <circle cx="105" cy="51" r="6.5" fill="#1f2328"/>
+  <circle cx="151" cy="51" r="6.5" fill="#1f2328"/>
+  <!-- großes Monokel mit Kette -->
+  <path d="M176 64 Q222 92 210 132" fill="none" stroke="#c99a1a" stroke-width="3.5" stroke-dasharray="5 3.5" stroke-linecap="round"/>
+  <circle cx="152" cy="44" r="30" fill="#bfe0ff" fill-opacity="0.3" stroke="#c99a1a" stroke-width="7"/>
+  <circle cx="152" cy="44" r="30" fill="none" stroke="#8a6a10" stroke-width="1.5"/>
+  <path d="M134 30 Q142 21 154 20" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" opacity="0.85"/>
+</svg>

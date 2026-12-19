@@ -1,5 +1,7 @@
 # csvlint
 
+<img src="assets/csvlint.png" alt="csvlint-Icon: rostfarbene Krabbe mit Monokel, liest eine Liste" width="96" align="right">
+
 Werkzeug in Rust, das CSV-Dateien prüft, fehlerhafte Zeilen meldet und auf Wunsch
 eine bereinigte Kopie schreibt – als Kommandozeilenprogramm (`csvlint`) und mit
 grafischer Oberfläche (`csvlint-gui`).
@@ -22,11 +24,26 @@ Auf der Release-Seite des Repositorys liegen Archive für
 |---|---|---|
 | Windows x86_64 | `csvlint-vX.Y.Z-x86_64-pc-windows-msvc.zip` | `csvlint.exe`, `csvlint-gui.exe` |
 | Linux x86_64 (statisch, jede Distribution) | `csvlint-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` | `csvlint` |
-| Linux x86_64 (glibc) | `csvlint-gui-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | `csvlint-gui` |
+| Linux x86_64 (glibc) | `csvlint-gui-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | `csvlint-gui`, `csvlint.desktop`, Icon |
 
 Zu jedem Archiv gibt es eine `.sha256`-Datei mit der Prüfsumme. Die Programme
 auspacken und in einen Ordner im `PATH` legen. Die GUI braucht unter Linux eine
 grafische Sitzung (X11 oder Wayland) und einen Grafiktreiber mit Vulkan.
+
+Damit die GUI unter Linux im Anwendungsmenü mit Icon erscheint und sich CSV-Dateien
+mit ihr öffnen lassen (im ausgepackten Ordner, nur für den eigenen Benutzer):
+
+```sh
+install -Dm755 csvlint-gui     ~/.local/bin/csvlint-gui
+install -Dm644 csvlint.desktop ~/.local/share/applications/csvlint.desktop
+install -Dm644 csvlint.svg     ~/.local/share/icons/hicolor/scalable/apps/csvlint.svg
+install -Dm644 csvlint.png     ~/.local/share/icons/hicolor/256x256/apps/csvlint.png
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+```
+
+`~/.local/bin` muss im `PATH` liegen. Der Name `csvlint.desktop` passt zur
+App-ID des Fensters (`csvlint`); so ordnen Taskleiste und Dock das Fenster dem
+Icon zu.
 
 ### Aus dem Quellcode
 
@@ -320,11 +337,16 @@ Der Code ist ein Cargo-Workspace:
 | `crates/csvlint-core` | die gesamte Prüflogik als Bibliothek – ohne Abhängigkeit von CLI oder GUI |
 | `crates/csvlint-cli` | die Kommandozeile (Binary `csvlint`) |
 | `crates/csvlint-gui` | die grafische Oberfläche mit gpui (Binary `csvlint-gui`) |
+| `assets` | Programm-Icon: `csvlint.svg` (Quelle), daraus `csvlint.ico` (16–256 px) und `csvlint.png`; `csvlint.desktop` für Linux |
 
 CLI und GUI nutzen nur `csvlint-core`:
 `csvlint_core::run(&options, &control, |issue| …)` führt einen kompletten
 Prüflauf aus, meldet Befunde laufend über den Callback und lässt sich über
 `Control` beobachten und abbrechen.
+
+Unter Windows betten die `build.rs` von CLI und GUI `assets/csvlint.ico` als
+Ressource 1 ein (`embed-resource`); gpui verwendet sie auch als Fenster-Icon.
+Nach einer Änderung am SVG müssen `.ico` und `.png` neu erzeugt werden.
 
 GitHub Actions prüft jeden Push auf `main` und jeden Pull Request
 (`.github/workflows/ci.yml`). Ein gepushter Tag `vX.Y.Z` baut die Binaries und
