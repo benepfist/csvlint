@@ -132,6 +132,37 @@ impl Choice for OutEncodingChoice {
     }
 }
 
+/// Hell oder dunkel; `System` folgt der Einstellung des Betriebssystems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppearanceChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceChoice {
+    /// Dunkle Darstellung verwenden? `system_dark`: Einstellung des Systems.
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
+impl Choice for AppearanceChoice {
+    const ALL: &'static [Self] = &[Self::System, Self::Light, Self::Dark];
+    fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Hell",
+            Self::Dark => "Dunkel",
+        }
+    }
+}
+
 /// Reihenfolge beim Durchschalten des Typs einer Spalte; `None` = nicht vorgegeben.
 pub fn next_column_type(ty: Option<ColumnType>) -> Option<ColumnType> {
     match ty {
@@ -158,6 +189,8 @@ pub struct Settings {
     pub fixes: Fixes,
     /// Manuell korrigierte Zeilen der geöffneten Datei.
     pub manual_edits: Vec<ManualEdit>,
+    /// Helle oder dunkle Darstellung der Oberfläche.
+    pub appearance: AppearanceChoice,
 }
 
 impl Default for Settings {
@@ -172,6 +205,7 @@ impl Default for Settings {
             column_types: Vec::new(),
             fixes: Fixes::default(),
             manual_edits: Vec::new(),
+            appearance: AppearanceChoice::System,
         }
     }
 }
@@ -284,5 +318,13 @@ mod tests {
             }
         }
         assert_eq!(seen, 5);
+    }
+
+    #[test]
+    fn appearance_follows_system_only_in_system_mode() {
+        assert!(AppearanceChoice::System.is_dark(true));
+        assert!(!AppearanceChoice::System.is_dark(false));
+        assert!(AppearanceChoice::Dark.is_dark(false));
+        assert!(!AppearanceChoice::Light.is_dark(true));
     }
 }

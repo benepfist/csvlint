@@ -17,13 +17,14 @@ use csvlint_core::{FileInfo, Fix, Issue, ManualEdit, Outcome, Phase, Severity};
 use gpui::{
     AnyElement, App, Context, Div, Entity, ExternalPaths, Focusable, FontWeight, KeyBinding,
     PathPromptOptions, SharedString, StyledText, Subscription, UniformListScrollHandle, Window,
-    actions, deferred, div, prelude::*, px, relative, rgb, rgba, uniform_list,
+    WindowAppearance, actions, deferred, div, prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 
 use crate::input::LineInput;
 use crate::job::{Done, Job, Kind};
 use crate::settings::{
-    Choice, DelimiterChoice, EncodingChoice, OutEncodingChoice, Settings, next_column_type,
+    AppearanceChoice, Choice, DelimiterChoice, EncodingChoice, OutEncodingChoice, Settings,
+    next_column_type,
 };
 use crate::theme::{self, *};
 
@@ -142,11 +143,11 @@ fn fields_table(content: &str, marks: &[Range<usize>], severity: Severity, info:
                         .into_any_element()
                 }
                 Some(_) => div()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(c().muted))
                     .child("(leer)")
                     .into_any_element(),
                 None => div()
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(c().error))
                     .child("(fehlt)")
                     .into_any_element(),
             };
@@ -162,13 +163,13 @@ fn fields_table(content: &str, marks: &[Range<usize>], severity: Severity, info:
                 .px_1()
                 .py(px(2.))
                 .border_b_1()
-                .border_color(rgb(HOVER))
-                .when(extra || missing, |r| r.bg(rgb(ERROR_BG)))
+                .border_color(rgb(c().hover))
+                .when(extra || missing, |r| r.bg(rgb(c().error_bg)))
                 .child(
                     div()
                         .w(px(28.))
                         .flex_none()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(c().muted))
                         .child((i + 1).to_string()),
                 )
                 .child(
@@ -176,7 +177,7 @@ fn fields_table(content: &str, marks: &[Range<usize>], severity: Severity, info:
                         .w(px(170.))
                         .flex_none()
                         .truncate()
-                        .text_color(rgb(if extra { ERROR } else { MUTED }))
+                        .text_color(rgb(if extra { c().error } else { c().muted }))
                         .child(name),
                 )
                 .child(
@@ -595,9 +596,9 @@ impl CsvLint {
             .gap_2()
             .px_3()
             .py_2()
-            .bg(rgb(PANEL))
+            .bg(rgb(c().panel))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(c().border))
             .child(
                 primary_button("open", "Datei öffnen…", true)
                     .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
@@ -608,7 +609,7 @@ impl CsvLint {
                     .min_w_0()
                     .truncate()
                     .text_sm()
-                    .text_color(rgb(if has_file { TEXT } else { MUTED }))
+                    .text_color(rgb(if has_file { c().text } else { c().muted }))
                     .child(file_label),
             )
             .child(
@@ -641,9 +642,9 @@ impl CsvLint {
             .gap_4()
             .p_3()
             .overflow_y_scroll()
-            .bg(rgb(PANEL))
+            .bg(rgb(c().panel))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(c().border))
             .child(self.choice_group(
                 "Trennzeichen",
                 "delimiter",
@@ -731,6 +732,16 @@ impl CsvLint {
             })
             .child(self.render_columns(cx))
             .child(self.choice_group(
+                "Darstellung",
+                "appearance",
+                s.appearance,
+                |this, v: AppearanceChoice, cx| {
+                    this.settings.appearance = v;
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(self.choice_group(
                 "Kodierung der bereinigten Datei",
                 "out-encoding",
                 s.out_encoding,
@@ -809,7 +820,7 @@ impl CsvLint {
                             .text_xs()
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(if is_text { ACCENT } else { BORDER }))
+                            .border_color(rgb(if is_text { c().accent } else { c().border }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.text_column = (!is_text).then_some(i);
                                 this.check(cx);
@@ -825,11 +836,11 @@ impl CsvLint {
                             .py(px(2.))
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(c().border))
                             .text_xs()
-                            .text_color(rgb(if given.is_some() { TEXT } else { MUTED }))
+                            .text_color(rgb(if given.is_some() { c().text } else { c().muted }))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(HOVER)))
+                            .hover(|s| s.bg(rgb(c().hover)))
                             .child(type_label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(ty) = this.settings.column_types.get_mut(i) {
@@ -851,12 +862,12 @@ impl CsvLint {
                 d.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(c().muted))
                         .child("Nach dem Öffnen einer Datei stehen hier ihre Spalten."),
                 )
             })
             .when(!rows.is_empty(), |d| {
-                d.child(div().text_xs().text_color(rgb(MUTED)).child(
+                d.child(div().text_xs().text_color(rgb(c().muted)).child(
                     "Freitext: nicht maskierte Trennzeichen reparieren. Typ: klicken zum Vorgeben.",
                 ))
                 .children(rows)
@@ -896,30 +907,42 @@ impl CsvLint {
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(theme::stat("Datensätze", s.records, TEXT))
-                .child(theme::stat("gültig", s.valid, OK))
+                .child(theme::stat("Datensätze", s.records, c().text))
+                .child(theme::stat("gültig", s.valid, c().ok))
                 .child(theme::stat(
                     "repariert",
                     s.repaired,
-                    if s.repaired > 0 { WARNING } else { MUTED },
+                    if s.repaired > 0 {
+                        c().warning
+                    } else {
+                        c().muted
+                    },
                 ))
                 .child(theme::stat(
                     "fehlerhaft",
                     s.invalid,
-                    if s.invalid > 0 { ERROR } else { MUTED },
+                    if s.invalid > 0 { c().error } else { c().muted },
                 ))
                 .child(theme::stat(
                     "Typ-Warnungen",
                     s.type_warnings,
-                    if s.type_warnings > 0 { WARNING } else { MUTED },
+                    if s.type_warnings > 0 {
+                        c().warning
+                    } else {
+                        c().muted
+                    },
                 ))
         });
 
         let verdict = self.outcome.as_ref().map(|o| {
             let (text, fg, bg) = if o.is_clean() {
-                ("Keine Fehler und Warnungen", OK, OK_BG)
+                ("Keine Fehler und Warnungen", c().ok, c().ok_bg)
             } else {
-                ("Die Datei hat Fehler oder Warnungen", ERROR, ERROR_BG)
+                (
+                    "Die Datei hat Fehler oder Warnungen",
+                    c().error,
+                    c().error_bg,
+                )
             };
             div()
                 .px_2()
@@ -939,14 +962,14 @@ impl CsvLint {
             .gap_2()
             .p_3()
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(c().border))
             .child(
                 div().flex().items_center().gap_3().children(verdict).child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .text_sm()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(c().muted))
                         .child(details.join("  ·  ")),
                 ),
             )
@@ -973,9 +996,9 @@ impl CsvLint {
                     .py(px(2.))
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(if on { fg } else { BORDER }))
-                    .bg(rgb(if on { bg } else { PANEL }))
-                    .text_color(rgb(if on { fg } else { MUTED }))
+                    .border_color(rgb(if on { fg } else { c().border }))
+                    .bg(rgb(if on { bg } else { c().panel }))
+                    .text_color(rgb(if on { fg } else { c().muted }))
                     .text_sm()
                     .cursor_pointer()
                     .child(format!("{} {}", self.counts[i], severity_plural(sev)))
@@ -984,7 +1007,7 @@ impl CsvLint {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(c().muted))
                     .child("Klicken blendet ein/aus"),
             )
     }
@@ -1012,17 +1035,17 @@ impl CsvLint {
                         .px_3()
                         .text_sm()
                         .border_b_1()
-                        .border_color(rgb(HOVER))
+                        .border_color(rgb(c().hover))
                         .cursor_pointer()
-                        .when(selected, |r| r.bg(rgb(SELECTED)))
-                        .when(!selected, |r| r.hover(|s| s.bg(rgb(HOVER))))
+                        .when(selected, |r| r.bg(rgb(c().selected)))
+                        .when(!selected, |r| r.hover(|s| s.bg(rgb(c().hover))))
                         .child(
                             div()
                                 .w(px(64.))
                                 .flex_none()
                                 .text_right()
                                 .font_family(mono_font())
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(c().muted))
                                 .child(issue.line.to_string()),
                         )
                         .child(
@@ -1050,7 +1073,7 @@ impl CsvLint {
                                 .flex_none()
                                 .truncate()
                                 .font_family(mono_font())
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(c().muted))
                                 .child(content_text(issue)),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1072,9 +1095,9 @@ impl CsvLint {
             .py_1()
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(MUTED))
+            .text_color(rgb(c().muted))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(c().border))
             .child(div().w(px(64.)).flex_none().text_right().child("Zeile"))
             .child(
                 div()
@@ -1102,7 +1125,7 @@ impl CsvLint {
                 .flex()
                 .justify_center()
                 .pt_8()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(c().muted))
                 .child(text)
                 .into_any_element()
         } else {
@@ -1128,8 +1151,8 @@ impl CsvLint {
             .mx_3()
             .rounded_md()
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
+            .border_color(rgb(c().border))
+            .bg(rgb(c().panel))
             .overflow_hidden()
             .child(header)
             .child(body)
@@ -1217,7 +1240,7 @@ impl CsvLint {
                 div()
                     .p_2()
                     .rounded(px(3.))
-                    .bg(rgb(BG))
+                    .bg(rgb(c().bg))
                     .font_family(mono_font())
                     .child(content_text(issue))
                     .into_any_element(),
@@ -1248,8 +1271,8 @@ impl CsvLint {
                 .mt_2()
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(PANEL))
+                .border_color(rgb(c().border))
+                .bg(rgb(c().panel))
                 .text_sm()
                 .overflow_hidden()
                 .child(title)
@@ -1269,21 +1292,21 @@ impl CsvLint {
         let mut notes: Vec<(u32, String)> = Vec::new();
         let unencodable = edit.unencodable(info.encoding);
         if text.is_empty() {
-            notes.push((MUTED, "Leerer Inhalt: Die Zeile wird entfernt.".into()));
+            notes.push((c().muted, "Leerer Inhalt: Die Zeile wird entfernt.".into()));
         } else {
             let parsed = parse(text.as_bytes(), info.delimiter);
             let found = parsed.fields.len();
             let expected = info.columns.len();
             if !parsed.complete {
-                notes.push((ERROR, "Anführungszeichen wird nicht geschlossen".into()));
+                notes.push((c().error, "Anführungszeichen wird nicht geschlossen".into()));
             } else if expected > 0 && found != expected {
-                notes.push((ERROR, format!("{found} Felder, erwartet {expected}")));
+                notes.push((c().error, format!("{found} Felder, erwartet {expected}")));
             } else {
-                notes.push((OK, format!("{found} Felder")));
+                notes.push((c().ok, format!("{found} Felder")));
             }
             for &field in &parsed.quote_errors {
                 notes.push((
-                    ERROR,
+                    c().error,
                     format!(
                         "Anführungszeichen in Feld {} nicht korrekt maskiert",
                         field + 1
@@ -1294,13 +1317,13 @@ impl CsvLint {
         if !unencodable.is_empty() {
             let chars: String = unencodable.iter().collect();
             notes.push((
-                ERROR,
+                c().error,
                 format!("Zeichen in {} nicht darstellbar: {chars}", info.encoding),
             ));
         }
         if text.contains('\u{FFFD}') {
             notes.push((
-                WARNING,
+                c().warning,
                 "Enthält � (ungültige Zeichen aus der Datei) – bitte durch das richtige Zeichen ersetzen"
                     .into(),
             ));
@@ -1320,8 +1343,8 @@ impl CsvLint {
             .p_4()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
+            .border_color(rgb(c().border))
+            .bg(rgb(c().panel))
             .text_sm()
             .child(
                 div()
@@ -1329,7 +1352,7 @@ impl CsvLint {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("Zeile {} manuell korrigieren", ed.line)),
             )
-            .child(div().text_color(rgb(MUTED)).child(
+            .child(div().text_color(rgb(c().muted)).child(
                 "⏎ steht für einen Zeilenumbruch im Feld. Enter übernimmt, Esc bricht ab. \
                  Die Korrektur gilt für die Prüfung und die bereinigte Datei; die \
                  Originaldatei bleibt unverändert.",
@@ -1340,8 +1363,8 @@ impl CsvLint {
                     .py_1()
                     .rounded(px(3.))
                     .border_1()
-                    .border_color(rgb(ACCENT))
-                    .bg(rgb(PANEL))
+                    .border_color(rgb(c().accent))
+                    .bg(rgb(c().panel))
                     .font_family(mono_font())
                     .overflow_hidden()
                     .child(ed.input.clone()),
@@ -1358,7 +1381,7 @@ impl CsvLint {
                     .overflow_y_scroll()
                     .rounded(px(3.))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(c().border))
                     .when(!text.is_empty(), |d| {
                         d.child(fields_table(text, &[], Severity::Error, info))
                     }),
@@ -1410,7 +1433,7 @@ impl CsvLint {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgba(0x1f232850))
+                .bg(rgba(c().overlay))
                 .occlude()
                 .child(dialog),
         ))
@@ -1425,9 +1448,9 @@ impl CsvLint {
             .h(px(36.))
             .px_3()
             .mt_2()
-            .bg(rgb(PANEL))
+            .bg(rgb(c().panel))
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(c().border))
             .text_sm();
 
         if let Some(job) = &self.job {
@@ -1447,13 +1470,13 @@ impl CsvLint {
                         .flex_1()
                         .h(px(6.))
                         .rounded_full()
-                        .bg(rgb(HOVER))
+                        .bg(rgb(c().hover))
                         .child(
                             div()
                                 .h_full()
                                 .w(relative(fraction))
                                 .rounded_full()
-                                .bg(rgb(ACCENT)),
+                                .bg(rgb(c().accent)),
                         ),
                 )
                 .child(
@@ -1465,15 +1488,15 @@ impl CsvLint {
 
         match &self.message {
             Some(Message::Success(text)) => bar
-                .text_color(rgb(OK))
+                .text_color(rgb(c().ok))
                 .child(div().truncate().child(text.clone()))
                 .into_any_element(),
             Some(Message::Error(text)) => bar
-                .text_color(rgb(ERROR))
+                .text_color(rgb(c().error))
                 .child(div().truncate().child(text.clone()))
                 .into_any_element(),
             None => bar
-                .text_color(rgb(MUTED))
+                .text_color(rgb(c().muted))
                 .child("Bereit")
                 .into_any_element(),
         }
@@ -1491,14 +1514,14 @@ impl CsvLint {
             .rounded_lg()
             .border_2()
             .border_dashed()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(c().border))
             .child(
                 div()
                     .text_xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("CSV-Datei hierher ziehen"),
             )
-            .child(div().text_color(rgb(MUTED)).child("oder"))
+            .child(div().text_color(rgb(c().muted)).child("oder"))
             .child(
                 primary_button("open-welcome", "Datei öffnen…", true)
                     .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
@@ -1506,7 +1529,7 @@ impl CsvLint {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(c().muted))
                     .child("Kodierung, Trennzeichen und Zeilenenden werden automatisch erkannt."),
             )
     }
@@ -1515,6 +1538,12 @@ impl CsvLint {
 impl Render for CsvLint {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_title(window);
+        // Farben vor allem anderen festlegen: alle Elemente lesen `theme::c()`
+        let system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        theme::set_dark(self.settings.appearance.is_dark(system_dark));
 
         let main: AnyElement = if self.input.is_none() {
             self.render_welcome(cx).into_any_element()
@@ -1537,14 +1566,14 @@ impl Render for CsvLint {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(c().bg))
+            .text_color(rgb(c().text))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(path) = paths.paths().first() {
                     this.open(path.clone(), cx);
                 }
             }))
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(SELECTED)))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(c().selected)))
             .child(self.render_toolbar(cx))
             .child(
                 div()

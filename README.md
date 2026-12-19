@@ -120,6 +120,9 @@ csvlint-gui daten.csv        # Datei direkt öffnen und prüfen
   entfernt die Zeile. Korrekturen sind in der Seitenleiste aufgeführt und
   lassen sich einzeln oder alle verwerfen; beim Öffnen einer anderen Datei
   entfallen sie.
+- **Darstellung:** Hell, Dunkel oder „System“ (Standard), das der Einstellung
+  des Betriebssystems folgt und einen Wechsel dort sofort übernimmt. Die Auswahl
+  steht unten in der Seitenleiste und gilt bis zum Schließen des Programms.
 - **Bereinigte Datei speichern…** schreibt dieselbe Datei wie `--out`,
   **Bericht speichern…** denselben Textbericht wie `--report`.
 - Große Dateien: Fortschrittsbalken und **Abbrechen**; eine abgebrochene

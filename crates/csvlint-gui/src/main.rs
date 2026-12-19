@@ -43,8 +43,11 @@ fn main() {
                 app_id: Some("csvlint".into()),
                 ..Default::default()
             },
-            move |_, cx| {
+            move |window, cx| {
                 cx.new(|cx| {
+                    // Wechsel zwischen hell und dunkel im System sofort übernehmen
+                    cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+                        .detach();
                     let mut view = CsvLint::new();
                     if let Some(path) = initial {
                         view.open(path, cx);

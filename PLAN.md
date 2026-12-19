@@ -110,6 +110,11 @@ println!("{} fehlerhaft", outcome.summary.invalid);
   Byte-Bereiche in `Issue::content` (`validator::issue_marks`); die GUI zeigt sie
   per `StyledText::with_highlights` in der Farbe der Schwere. Keine Markierung
   z.B. bei zu wenigen Feldern, Freitext-Reparatur und Hinweisen ohne Inhalt.
+- **Hell und dunkel:** `theme::Palette` mit `LIGHT` und `DARK`; `theme::c()` liefert
+  die aktuelle Palette, `render` legt sie vor allem anderen fest (Auswahl oder
+  `window.appearance()`), `observe_window_appearance` zeichnet bei einem
+  Systemwechsel neu. Die Windows-Titelleiste färbt gpui nach dem System, nicht
+  nach der Auswahl.
 - **Einstellungen ohne Texteingabe:** Alle Einstellungen sind Auswahlen
   (Trennzeichen und Kodierungen aus festen Listen, Spalten aus der Vorschau).
 - **Manuelle Korrektur:** `Options::manual_edits` (`fix::ManualEdit`: Startzeile,

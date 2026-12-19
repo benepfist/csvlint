@@ -15,7 +15,7 @@ use gpui::{
     prelude::*, px, relative, rgb, rgba, size,
 };
 
-use crate::theme::{ACCENT, MUTED};
+use crate::theme::c;
 
 actions!(
     line_input,
@@ -540,7 +540,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.to_string(), rgb(MUTED).into())
+            (input.placeholder.to_string(), rgb(c().muted).into())
         } else {
             (content.clone(), style.color)
         };
@@ -615,7 +615,7 @@ impl Element for TextElement {
                         point(left + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(ACCENT),
+                    rgb(c().accent),
                 )),
             )
         } else {
@@ -625,7 +625,7 @@ impl Element for TextElement {
                         point(left + line.x_for_index(selected_range.start), bounds.top()),
                         point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
-                    rgba(0x2557d640),
+                    rgba(c().selection),
                 )),
                 None,
             )
