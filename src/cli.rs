@@ -7,6 +7,7 @@ use clap::Parser;
 use encoding_rs::Encoding;
 
 use crate::encoding::parse_encoding;
+use crate::types::{ColumnTypeSpec, parse_column_type_spec};
 
 /// Validiert eine CSV-Datei und meldet fehlerhafte Zeilen.
 #[derive(Parser, Debug)]
@@ -47,10 +48,24 @@ pub struct Cli {
     #[arg(long)]
     pub no_header: bool,
 
-    /// Keine Spaltentypen erkennen und prüfen (spart den zusätzlichen Durchlauf).
-    /// Reparaturen über --text-column werden dann ohne Plausibilitätsprüfung übernommen.
+    /// Spaltentypen aus den Daten erkennen und prüfen (zusätzlicher Durchlauf).
+    /// Werte, die nicht zum Typ passen, werden als Warnung gemeldet; Reparaturen
+    /// über --text-column werden nur übernommen, wenn die Typen danach passen.
     #[arg(long)]
-    pub no_type_check: bool,
+    pub type_check: bool,
+
+    /// Typ einer Spalte vorgeben: SPALTE=TYP mit TYP = text, ganzzahl, zahl oder
+    /// datum; SPALTE als Name oder Nummer ab 1. Mehrfach angebbar oder durch
+    /// Komma getrennt. Aktiviert die Typprüfung für diese Spalten; zusammen mit
+    /// --type-check hat die Vorgabe Vorrang vor dem erkannten Typ.
+    #[arg(
+        short = 'c',
+        long,
+        value_name = "SPALTE=TYP",
+        value_delimiter = ',',
+        value_parser = parse_column_type_spec
+    )]
+    pub column_type: Vec<ColumnTypeSpec>,
 
     /// Maximale Anzahl physischer Zeilen eines Datensatzes (mehrzeilige Felder in
     /// Anführungszeichen). Wird sie überschritten, gilt das Anführungszeichen als
@@ -81,7 +96,7 @@ pub fn parse_delimiter(s: &str) -> Result<u8, String> {
 ///
 /// clap würde `-out` sonst als Kurzoption `-o` mit dem Wert `ut` lesen.
 pub fn normalize_args<I: IntoIterator<Item = OsString>>(args: I) -> Vec<OsString> {
-    const LONG: [&str; 9] = [
+    const LONG: [&str; 10] = [
         "out",
         "report",
         "delimiter",
@@ -89,7 +104,8 @@ pub fn normalize_args<I: IntoIterator<Item = OsString>>(args: I) -> Vec<OsString
         "out-encoding",
         "text-column",
         "no-header",
-        "no-type-check",
+        "type-check",
+        "column-type",
         "max-record-lines",
     ];
     args.into_iter()

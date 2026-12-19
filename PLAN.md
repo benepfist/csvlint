@@ -7,7 +7,7 @@ und optional eine bereinigte Kopie schreibt.
 
 ```
 csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <KODIERUNG>]]
-                [-report <DATEI>] [-t <SPALTE>] [--no-header] [--no-type-check]
+                [-report <DATEI>] [-t <SPALTE>] [--type-check] [-c <SPALTE=TYP>]... [--no-header]
                 [--max-record-lines N]
 ```
 
@@ -21,7 +21,8 @@ csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <K
 | `-r`, `-report`, `--report` | schreibt den Bericht in eine Datei statt nach stdout |
 | `-t`, `--text-column` | Freitext-Spalte (Name oder Nummer ab 1) für die Reparatur nicht maskierter Trennzeichen |
 | `--no-header` | erste Zeile ist keine Kopfzeile |
-| `--no-type-check` | keine Spaltentypen erkennen und prüfen |
+| `--type-check` | Spaltentypen aus den Daten erkennen und prüfen (opt-in) |
+| `-c`, `--column-type` | Spaltentyp vorgeben, z.B. `Betrag=zahl` (mehrfach oder kommagetrennt) |
 | `--max-record-lines` | max. physische Zeilen eines Datensatzes (Standard 100), siehe „Wiederaufsetzen“ |
 
 Alle langen Optionen funktionieren auch mit einem Bindestrich (`-out`, `-report`,
@@ -41,7 +42,7 @@ src/
   delimiter.rs  Trennzeichen erkennen
   parse.rs      Zerlegung eines Datensatzes in Felder (RFC 4180) mit Quote-Fehlern
   records.rs    physische Zeilen → Datensätze (mehrzeilige Felder, leere Zeilen, Wiederaufsetzen)
-  types.rs      Spaltentypen lernen (1. Durchlauf) und Werte prüfen
+  types.rs      Spaltentypen: Vorgaben parsen, lernen (1. Durchlauf), Werte prüfen
   validator.rs  Prüfungen, Reparatur der Freitext-Spalte (2. Durchlauf)
   output.rs     --out: Originalbytes durchreichen oder umkodieren
   report.rs     Textbericht und Zusammenfassung
@@ -91,13 +92,24 @@ Anführungszeichen gesetzt (enthaltene `"` werden verdoppelt). Alle übrigen Byt
 der Zeile bleiben unverändert. Eindeutig ist das nur bei **einer**
 Freitext-Spalte; sind Teile bereits maskiert, wird nicht repariert.
 
-Die Reparatur wird nur übernommen, wenn danach alle typisierten Spalten (außer
-der Freitext-Spalte) zum Spaltentyp passen. Sonst ist die Zeile ein Fehler mit
-Begründung, z.B. „'viele' in Spalte 'Betrag' ist kein Wert vom Typ Zahl“.
+Ist die Typprüfung aktiv, wird die Reparatur nur übernommen, wenn danach alle
+typisierten Spalten (außer der Freitext-Spalte) zum Spaltentyp passen. Sonst ist
+die Zeile ein Fehler mit Begründung, z.B. „'viele' in Spalte 'Betrag' ist kein
+Wert vom Typ Zahl“. Ohne Typprüfung wird jede Reparatur übernommen.
 
-### Spaltentypen
-Ein zusätzlicher erster Durchlauf lernt die Typen aus allen Datensätzen mit
-richtiger Feldanzahl (abschaltbar mit `--no-type-check`).
+### Spaltentypen (opt-in)
+Standardmäßig werden keine Typen geprüft. Aktivieren lässt sich die Prüfung auf
+zwei Arten, die sich kombinieren lassen:
+
+- `--type-check`: ein zusätzlicher erster Durchlauf lernt die Typen aus allen
+  Datensätzen mit richtiger Feldanzahl.
+- `--column-type SPALTE=TYP` (`-c`): Typ fest vorgeben, SPALTE als Name oder
+  Nummer ab 1, TYP = `text`, `ganzzahl`, `zahl`, `datum` (auch englisch:
+  `string`, `integer`, `number`, `date`). Mehrfach angebbar oder durch Komma
+  getrennt: `-c Betrag=zahl,Datum=datum`. Ohne `--type-check` werden nur diese
+  Spalten geprüft; mit `--type-check` hat die Vorgabe Vorrang vor dem erkannten
+  Typ (z.B. `-c PLZ=text`, falls eine Spalte fälschlich als Zahl erkannt wird).
+  Unbekannte Spalte oder unbekannter Typ → Exit-Code 2.
 
 | Typ | Beispiele |
 |---|---|
@@ -106,15 +118,16 @@ richtiger Feldanzahl (abschaltbar mit `--no-type-check`).
 | Datum | `31.12.2026`, `1.2.26`, `2026-12-31`, `12/31/2026`, optional mit Uhrzeit (`2026-12-31T08:00:00Z`) |
 | Text | alles andere |
 
-Regel: Eine Spalte bekommt einen Typ, wenn mindestens 5 Werte passen und
+Regel für die Erkennung: Eine Spalte bekommt einen Typ, wenn mindestens 5 Werte passen und
 höchstens 5 % der Werte abweichen, **mindestens aber ein Ausreißer erlaubt ist**.
 So wird auch in kleinen Dateien ein einzelner falscher Wert gefunden.
 Leere Werte zählen nicht und passen zu jedem Typ. Ganzzahl nur, wenn alle Zahlen
 der Spalte ganzzahlig sind.
 
 Werte in normalen Zeilen, die nicht zum Typ passen, werden als **Warnung**
-gemeldet. Die Zeile bleibt in `--out`, der Exit-Code ist 1. Die erkannten Typen
-stehen in der Zusammenfassung des Berichts.
+gemeldet. Die Zeile bleibt in `--out`, der Exit-Code ist 1. Bei aktiver
+Typprüfung listet die Zusammenfassung alle Spalten mit Typ und Herkunft
+(`erkannt`, `vorgegeben` oder `nicht geprüft`).
 
 ### Wiederaufsetzen bei offenem Anführungszeichen
 Ein Feld in Anführungszeichen darf Zeilenumbrüche enthalten. Bleibt es bis zum
@@ -129,14 +142,14 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
    Kodierung (Erkennung, `--encoding`, `--out-encoding`), byte-genaue Ausgabe,
    Reparatur der Freitext-Spalte
 2b. **Spaltentypen** ✅ – Erkennung (Ganzzahl, Zahl, Datum, Text), Typ-Warnungen,
-   Plausibilitätsprüfung reparierter Zeilen
+   Plausibilitätsprüfung reparierter Zeilen; opt-in über `--type-check` und
+   `--column-type`
 3. **Ausgabe**
    - `--format text|json|csv` für den Bericht
    - `--max-errors N` / `--quiet`
    - Option `--out-bom` / `--no-bom` bei Konvertierung
 4. **Erweiterte Validierung (optional)**
-   - Spaltentypen explizit vorgeben (`--column-type Datum=datum` oder Schema-Datei
-     mit Pflichtfeld, Regex), statt sie nur aus den Daten zu lernen
+   - Schema-Datei (Spaltentypen, Pflichtfeld, Regex) statt vieler `--column-type`
    - Freitext-Spalte automatisch bestimmen: die Text-Spalte, bei der die
      Reparatur als einzige typkonsistent ist
    - weitere Typen: Wahrheitswert, Betrag mit Währung/Prozent
@@ -149,15 +162,17 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
 - Die Kopfzeile wird immer in die `--out`-Datei geschrieben, auch wenn sie Fehler hat.
 - Reparierte Zeilen landen in `--out`, führen aber zu Exit-Code 1.
 - Fallback-Kodierung bei ungültigem UTF-8 ist Windows-1252.
-- Spaltentypen werden aus den Daten gelernt; Typ-Abweichungen sind Warnungen
-  (Zeile bleibt in `--out`), führen aber zu Exit-Code 1.
+- Die Typprüfung ist opt-in (`--type-check`, `--column-type`); Typ-Abweichungen
+  sind Warnungen (Zeile bleibt in `--out`), führen aber zu Exit-Code 1.
+- Ohne Typprüfung werden Reparaturen über `--text-column` ungeprüft übernommen.
 
 ## Bekannte Grenzen
 - Die Reparatur bleibt eine Heuristik: Passen nach dem Zusammenführen zufällig
   alle Typen (z.B. nur Text-Spalten hinter der Freitext-Spalte), wird auch eine
   aus anderem Grund verschobene Zeile „repariert“.
-- Gibt es zu wenige Werte (weniger als 5 passende) oder zu viele Ausreißer, gilt
-  die Spalte als Text und wird nicht geprüft.
+- Bei der Erkennung gilt eine Spalte mit zu wenigen Werten (weniger als 5
+  passende) oder zu vielen Ausreißern als Text und wird nicht geprüft –
+  Abhilfe: Typ per `--column-type` vorgeben.
 - Bei `/`-Datumsangaben wird nicht zwischen T/M/J und M/T/J unterschieden.
 - Bei UTF-16-Eingaben werden ungültige Byte-Folgen beim Umkodieren ersetzt
   und nicht als Fehler gemeldet.

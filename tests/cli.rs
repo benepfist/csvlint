@@ -148,13 +148,25 @@ fn implausible_repair_is_rejected_using_inferred_types() {
     )
     .unwrap();
 
-    let args = [
+    let base = [
         input.as_os_str(),
         "-t".as_ref(),
         "Text".as_ref(),
         "-out".as_ref(),
         out.as_os_str(),
     ];
+
+    // Standard: keine Typprüfung, Reparatur wird ungeprüft übernommen
+    let report = stdout(&csvlint(&base));
+    assert!(
+        report.contains("Zeile 8 [Warnung]: nicht maskiertes Trennzeichen"),
+        "{report}"
+    );
+    assert!(!report.contains("Spaltentypen"), "{report}");
+
+    // Opt-in: --type-check
+    let mut args = base.to_vec();
+    args.push("-type-check".as_ref());
     let o = csvlint(&args);
     assert_eq!(o.status.code(), Some(1));
     let report = stdout(&o);
@@ -170,7 +182,7 @@ fn implausible_repair_is_rejected_using_inferred_types() {
         report.contains("Zeile 9 [Warnung]: 'x' in Spalte 'Betrag' ist kein Wert vom Typ Zahl"),
         "{report}"
     );
-    assert!(report.contains("'Betrag': Zahl"), "{report}");
+    assert!(report.contains("'Betrag': Zahl (erkannt)"), "{report}");
     let written = fs::read_to_string(&out).unwrap();
     assert!(written.contains("6;\"Schraube; verzinkt\";0,10\n"));
     assert!(!written.contains("Fehler"));
@@ -178,14 +190,38 @@ fn implausible_repair_is_rejected_using_inferred_types() {
         written.contains("8;f;x\n"),
         "Zeilen mit Typ-Warnung bleiben erhalten"
     );
+}
 
-    // ohne Typprüfung wird wie bisher repariert
-    let mut args = args.to_vec();
-    args.push("--no-type-check".as_ref());
-    let report = stdout(&csvlint(&args));
+#[test]
+fn column_types_can_be_given_explicitly() {
+    let dir = tmp("coltype");
+    let input = dir.join("in.csv");
+    // nur 2 Datenzeilen: zu wenig für die Erkennung, Vorgabe greift trotzdem
+    fs::write(&input, "id;Datum;Betrag\n1;31.12.2026;5\n2;morgen;x\n").unwrap();
+
+    let o = csvlint(&[
+        input.as_os_str(),
+        "--column-type".as_ref(),
+        "Datum=datum,3=zahl".as_ref(),
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let report = stdout(&o);
     assert!(
-        report.contains("Zeile 8 [Warnung]: nicht maskiertes Trennzeichen"),
+        report.contains("'morgen' in Spalte 'Datum' ist kein Wert vom Typ Datum"),
         "{report}"
     );
-    assert!(!report.contains("Spaltentypen"), "{report}");
+    assert!(
+        report.contains("'x' in Spalte 'Betrag' ist kein Wert vom Typ Zahl"),
+        "{report}"
+    );
+    assert!(report.contains("'id': nicht geprüft"), "{report}");
+    assert!(report.contains("'Datum': Datum (vorgegeben)"), "{report}");
+
+    // ungültiger Typ und unbekannte Spalte
+    let o = csvlint(&[input.as_os_str(), "-c".as_ref(), "Datum=geld".as_ref()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unbekannter Typ 'geld'"));
+    let o = csvlint(&[input.as_os_str(), "-c".as_ref(), "Preis=zahl".as_ref()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nicht in der Kopfzeile gefunden"));
 }

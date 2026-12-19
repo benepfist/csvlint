@@ -111,12 +111,12 @@ fn run(cli: &Cli) -> Result<bool> {
         Ok(RecordReader::new(reader, delimiter, cli.max_record_lines))
     };
 
-    // Erster Durchlauf: Spaltentypen lernen
-    let types = if cli.no_type_check {
-        Vec::new()
-    } else {
+    // Erster Durchlauf (nur mit --type-check): Spaltentypen aus den Daten lernen
+    let inferred_types = if cli.type_check {
         types::infer(open_records()?, working, has_header)
             .context("Eingabedatei konnte nicht gelesen werden")?
+    } else {
+        Vec::new()
     };
 
     let config = validator::Config {
@@ -124,7 +124,8 @@ fn run(cli: &Cli) -> Result<bool> {
         has_header,
         encoding: working,
         text_column: cli.text_column.clone(),
-        types,
+        inferred_types,
+        column_types: cli.column_type.clone(),
     };
     let records = open_records()?;
     let summary = validator::validate(records, &config, out.as_mut(), |issue| {
@@ -141,7 +142,7 @@ fn run(cli: &Cli) -> Result<bool> {
         encoding: source.name(),
         encoding_detected: cli.encoding.is_none(),
         bom: detected.bom_len > 0,
-        type_check: !cli.no_type_check,
+        types_inferred: cli.type_check,
     };
     reporter.summary(&summary, &info)?;
 

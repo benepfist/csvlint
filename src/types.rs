@@ -42,6 +42,17 @@ impl fmt::Display for ColumnType {
 }
 
 impl ColumnType {
+    /// Typname aus `--column-type` (deutsch oder englisch, Groß-/Kleinschreibung egal).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "text" | "string" => Some(ColumnType::Text),
+            "ganzzahl" | "integer" | "int" => Some(ColumnType::Integer),
+            "zahl" | "number" | "decimal" | "dezimal" => Some(ColumnType::Number),
+            "datum" | "date" | "datetime" => Some(ColumnType::Date),
+            _ => None,
+        }
+    }
+
     /// Passt `value` (bereits ohne Anführungszeichen) zu diesem Typ?
     pub fn matches(self, value: &str) -> bool {
         let v = value.trim();
@@ -53,6 +64,33 @@ impl ColumnType {
                 ColumnType::Date => is_date(v),
             }
     }
+}
+
+/// Vorgegebener Spaltentyp aus `--column-type SPALTE=TYP`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnTypeSpec {
+    /// Spaltenname aus der Kopfzeile oder Nummer ab 1
+    pub column: String,
+    pub ty: ColumnType,
+}
+
+/// Liest `SPALTE=TYP`. Getrennt wird am letzten `=`, damit Spaltennamen
+/// selbst ein `=` enthalten dürfen.
+pub fn parse_column_type_spec(s: &str) -> Result<ColumnTypeSpec, String> {
+    let Some((column, ty)) = s.rsplit_once('=') else {
+        return Err(format!("'{s}': erwartet SPALTE=TYP, z.B. Betrag=zahl"));
+    };
+    let column = column.trim();
+    if column.is_empty() {
+        return Err(format!("'{s}': Spalte fehlt"));
+    }
+    let ty = ColumnType::from_name(ty).ok_or_else(|| {
+        format!("'{s}': unbekannter Typ '{ty}' (erlaubt: text, ganzzahl, zahl, datum)")
+    })?;
+    Ok(ColumnTypeSpec {
+        column: column.to_string(),
+        ty,
+    })
 }
 
 /// Wert eines Felds als Text: äußere Anführungszeichen entfernt, `""` → `"`.
@@ -368,6 +406,22 @@ mod tests {
             p.add(&[v]);
         }
         assert_eq!(p.finish(), [Text]);
+    }
+
+    #[test]
+    fn column_type_specs() {
+        assert_eq!(
+            parse_column_type_spec("Betrag=zahl"),
+            Ok(ColumnTypeSpec {
+                column: "Betrag".into(),
+                ty: Number
+            })
+        );
+        assert_eq!(parse_column_type_spec("3=DATE").unwrap().ty, Date);
+        assert_eq!(parse_column_type_spec("a=b=int").unwrap().column, "a=b");
+        assert!(parse_column_type_spec("Betrag").is_err());
+        assert!(parse_column_type_spec("=zahl").is_err());
+        assert!(parse_column_type_spec("Betrag=geld").is_err());
     }
 
     #[test]

@@ -12,8 +12,8 @@ pub struct RunInfo {
     pub encoding: &'static str,
     pub encoding_detected: bool,
     pub bom: bool,
-    /// Spaltentypen wurden erkannt und geprüft.
-    pub type_check: bool,
+    /// Spaltentypen wurden aus den Daten erkannt (`--type-check`).
+    pub types_inferred: bool,
 }
 
 /// Schreibt Befunde und Zusammenfassung als Text.
@@ -79,10 +79,16 @@ impl Reporter {
                 summary.empty_lines
             )?;
         }
-        if info.type_check && !summary.columns.is_empty() {
+        if !summary.columns.is_empty() {
             writeln!(w, "Spaltentypen:")?;
-            for (name, ty) in &summary.columns {
-                writeln!(w, "  {name}: {ty}")?;
+            for c in &summary.columns {
+                if c.explicit {
+                    writeln!(w, "  {}: {} (vorgegeben)", c.label, c.ty)?;
+                } else if info.types_inferred {
+                    writeln!(w, "  {}: {} (erkannt)", c.label, c.ty)?;
+                } else {
+                    writeln!(w, "  {}: nicht geprüft", c.label)?;
+                }
             }
         }
         w.flush()

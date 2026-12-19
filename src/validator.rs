@@ -10,7 +10,7 @@ use crate::encoding::{decode_lossy, decode_strict};
 use crate::output::OutWriter;
 use crate::parse::{Parsed, parse, strip_eol};
 use crate::records::{Item, RecordReader};
-use crate::types::{ColumnType, field_value};
+use crate::types::{ColumnType, ColumnTypeSpec, field_value};
 
 /// Einstellungen für einen Validierungslauf.
 #[derive(Debug, Clone)]
@@ -21,8 +21,20 @@ pub struct Config {
     pub encoding: &'static Encoding,
     /// Freitext-Spalte: Name aus der Kopfzeile oder Nummer ab 1.
     pub text_column: Option<String>,
-    /// Spaltentypen (aus `types::infer`). Leer = keine Typprüfung.
-    pub types: Vec<ColumnType>,
+    /// Aus den Daten erkannte Spaltentypen (`types::infer`, nur mit
+    /// `--type-check`). Leer = keine Erkennung.
+    pub inferred_types: Vec<ColumnType>,
+    /// Vorgegebene Spaltentypen (`--column-type`); haben Vorrang.
+    pub column_types: Vec<ColumnTypeSpec>,
+}
+
+/// Spalte mit Typ, für die Zusammenfassung.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnInfo {
+    pub label: String,
+    pub ty: ColumnType,
+    /// per `--column-type` vorgegeben (sonst erkannt)
+    pub explicit: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -159,8 +171,8 @@ pub struct Summary {
     pub type_warnings: u64,
     pub empty_lines: u64,
     pub header_errors: u64,
-    /// Spaltenbezeichnung und Typ (für die Zusammenfassung)
-    pub columns: Vec<(String, ColumnType)>,
+    /// Spalten mit Typ; leer, wenn keine Typprüfung aktiv war
+    pub columns: Vec<ColumnInfo>,
 }
 
 impl Summary {
@@ -173,18 +185,78 @@ impl Summary {
     }
 }
 
-/// Spaltennamen aus der Kopfzeile, für Meldungen.
-struct Columns {
+/// Spaltenaufbau der Datei: steht fest, sobald die Kopfzeile (bzw. ohne
+/// Kopfzeile der erste Datensatz) gelesen ist.
+struct Schema {
     names: Vec<String>,
+    expected: usize,
+    text_col: Option<usize>,
+    /// Typ je Spalte (`Text` = nicht geprüft)
+    types: Vec<ColumnType>,
+    /// Typ wurde per `--column-type` vorgegeben
+    explicit: Vec<bool>,
 }
 
-impl Columns {
+impl Schema {
+    fn resolve(config: &Config, names: Vec<String>, expected: usize) -> Result<Self> {
+        let text_col = config
+            .text_column
+            .as_deref()
+            .map(|spec| resolve_column("--text-column", spec, &names, expected))
+            .transpose()?;
+        let mut types: Vec<ColumnType> = (0..expected)
+            .map(|i| {
+                config
+                    .inferred_types
+                    .get(i)
+                    .copied()
+                    .unwrap_or(ColumnType::Text)
+            })
+            .collect();
+        let mut explicit = vec![false; expected];
+        for spec in &config.column_types {
+            let i = resolve_column("--column-type", &spec.column, &names, expected)?;
+            types[i] = spec.ty;
+            explicit[i] = true;
+        }
+        Ok(Self {
+            names,
+            expected,
+            text_col,
+            types,
+            explicit,
+        })
+    }
+
     /// `'Name'` bei Kopfzeile, sonst die Spaltennummer.
     fn label(&self, i: usize) -> String {
         match self.names.get(i) {
             Some(n) => format!("'{n}'"),
             None => format!("{}", i + 1),
         }
+    }
+
+    /// Felder, deren Wert nicht zum Spaltentyp passt: `(Spaltenindex, Wert)`.
+    /// `skip` = Freitext-Spalte, die nicht geprüft wird.
+    fn type_mismatches(
+        &self,
+        encoding: &'static Encoding,
+        raw: &[u8],
+        parsed: &Parsed,
+        skip: Option<usize>,
+    ) -> Vec<(usize, String)> {
+        let content = strip_eol(raw);
+        parsed
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| Some(i) != skip)
+            .filter_map(|(i, f)| {
+                let ty = *self.types.get(i)?;
+                let value = field_value(encoding, content, f);
+                (!ty.matches(&value)).then(|| (i, value.into_owned()))
+            })
+            .collect()
     }
 }
 
@@ -199,19 +271,8 @@ pub fn validate<R: BufRead, W: Write>(
     mut on_issue: impl FnMut(&Issue) -> Result<()>,
 ) -> Result<Summary> {
     let mut summary = Summary::default();
-    let mut expected: Option<usize> = None;
     let mut header_pending = config.has_header;
-    let mut columns = Columns { names: Vec::new() };
-    let mut text_col: Option<usize> = None;
-
-    if !config.has_header
-        && let Some(spec) = &config.text_column
-    {
-        let n = column_number(spec).with_context(|| {
-            format!("--text-column '{spec}': ohne Kopfzeile nur als Nummer möglich")
-        })?;
-        text_col = Some(n);
-    }
+    let mut schema: Option<Schema> = None;
 
     let mut report = |line: u64, kind: IssueKind, raw: &[u8]| {
         on_issue(&Issue {
@@ -255,17 +316,14 @@ pub fn validate<R: BufRead, W: Write>(
         );
 
         if std::mem::take(&mut header_pending) {
-            // Kopfzeile: legt Feldanzahl, Spaltennamen und Freitext-Spalte fest.
-            expected = Some(parsed.fields.len());
+            // Kopfzeile: legt Feldanzahl, Spaltennamen, Freitext-Spalte und Typen fest.
             let content = strip_eol(&raw);
-            columns.names = parsed
+            let names = parsed
                 .fields
                 .iter()
                 .map(|f| field_value(config.encoding, content, f).trim().to_string())
                 .collect();
-            if let Some(spec) = &config.text_column {
-                text_col = Some(resolve_text_column(spec, &columns.names)?);
-            }
+            schema = Some(Schema::resolve(config, names, parsed.fields.len())?);
             summary.header_errors += errors.len() as u64;
             for kind in errors {
                 report(line, kind, &raw)?;
@@ -282,30 +340,38 @@ pub fn validate<R: BufRead, W: Write>(
 
         summary.records += 1;
         let found = parsed.fields.len();
-        let expected = *expected.get_or_insert(found);
+        if schema.is_none() {
+            // ohne Kopfzeile legt der erste Datensatz die Feldanzahl fest
+            schema = Some(Schema::resolve(config, Vec::new(), found)?);
+        }
+        let schema = schema.as_ref().expect("Schema ist gesetzt");
+        let expected = schema.expected;
         let mut repaired = None;
         let mut warnings = Vec::new();
 
         if found == expected {
-            for (i, value) in type_mismatches(config, &raw, &parsed, None) {
+            for (i, value) in schema.type_mismatches(config.encoding, &raw, &parsed, None) {
                 warnings.push(IssueKind::TypeMismatch {
-                    column: columns.label(i),
+                    column: schema.label(i),
                     value,
-                    ty: config.types[i],
+                    ty: schema.types[i],
                 });
             }
-        } else if let Some(col) = text_col.filter(|_| found > expected && errors.is_empty())
+        } else if let Some(col) = schema
+            .text_col
+            .filter(|_| found > expected && errors.is_empty())
             && let Some(fixed) = repair(&raw, &parsed, col, expected)
         {
             // Reparatur nur übernehmen, wenn danach alle Spaltentypen passen.
             let reparsed = parse(strip_eol(&fixed), config.delimiter);
-            match type_mismatches(config, &fixed, &reparsed, Some(col))
+            match schema
+                .type_mismatches(config.encoding, &fixed, &reparsed, Some(col))
                 .into_iter()
                 .next()
             {
                 None => {
                     warnings.push(IssueKind::Repaired {
-                        column: columns.label(col),
+                        column: schema.label(col),
                         merged: found - expected + 1,
                     });
                     repaired = Some(fixed);
@@ -313,10 +379,10 @@ pub fn validate<R: BufRead, W: Write>(
                 Some((i, value)) => errors.push(IssueKind::RepairRejected {
                     expected,
                     found,
-                    text_column: columns.label(col),
-                    column: columns.label(i),
+                    text_column: schema.label(col),
+                    column: schema.label(i),
                     value,
-                    ty: config.types[i],
+                    ty: schema.types[i],
                 }),
             }
         } else {
@@ -352,35 +418,18 @@ pub fn validate<R: BufRead, W: Write>(
         }
     }
 
-    summary.columns = (0..expected.unwrap_or(0))
-        .map(|i| {
-            let ty = config.types.get(i).copied().unwrap_or(ColumnType::Text);
-            (columns.label(i), ty)
-        })
-        .collect();
+    // Spaltentypen nur aufführen, wenn die Typprüfung aktiv war.
+    let type_check = !config.inferred_types.is_empty() || !config.column_types.is_empty();
+    if let Some(schema) = schema.filter(|_| type_check) {
+        summary.columns = (0..schema.expected)
+            .map(|i| ColumnInfo {
+                label: schema.label(i),
+                ty: schema.types[i],
+                explicit: schema.explicit[i],
+            })
+            .collect();
+    }
     Ok(summary)
-}
-
-/// Felder, deren Wert nicht zum Spaltentyp passt: `(Spaltenindex, Wert)`.
-/// `skip` = Freitext-Spalte, die nicht geprüft wird.
-fn type_mismatches(
-    config: &Config,
-    raw: &[u8],
-    parsed: &Parsed,
-    skip: Option<usize>,
-) -> Vec<(usize, String)> {
-    let content = strip_eol(raw);
-    parsed
-        .fields
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| Some(i) != skip)
-        .filter_map(|(i, f)| {
-            let ty = *config.types.get(i)?;
-            let value = field_value(config.encoding, content, f);
-            (!ty.matches(&value)).then(|| (i, value.into_owned()))
-        })
-        .collect()
 }
 
 /// Schreibt einen Datensatz in die Ausgabedatei, falls gewünscht. Ist er in der
@@ -439,28 +488,26 @@ fn column_number(spec: &str) -> Option<usize> {
     spec.trim().parse::<usize>().ok()?.checked_sub(1)
 }
 
-/// Bestimmt den Index der Freitext-Spalte anhand der Kopfzeile.
-fn resolve_text_column(spec: &str, names: &[String]) -> Result<usize> {
-    let index = match column_number(spec) {
-        Some(i) => i,
-        None => match names
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(spec.trim()))
-        {
-            Some(i) => i,
-            None => bail!(
-                "--text-column '{spec}' nicht in der Kopfzeile gefunden (Spalten: {})",
-                names.join(", ")
-            ),
-        },
-    };
-    if index >= names.len() {
-        bail!(
-            "--text-column {spec}: die Datei hat nur {} Spalten",
-            names.len()
-        );
+/// Bestimmt den Index einer Spalte aus Name oder Nummer ab 1.
+fn resolve_column(option: &str, spec: &str, names: &[String], count: usize) -> Result<usize> {
+    if let Some(i) = column_number(spec) {
+        if i >= count {
+            bail!("{option} {spec}: die Datei hat nur {count} Spalten");
+        }
+        return Ok(i);
     }
-    Ok(index)
+    if names.is_empty() {
+        bail!("{option} '{spec}': ohne Kopfzeile nur als Spaltennummer möglich");
+    }
+    names
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case(spec.trim()))
+        .with_context(|| {
+            format!(
+                "{option} '{spec}' nicht in der Kopfzeile gefunden (Spalten: {})",
+                names.join(", ")
+            )
+        })
 }
 
 fn display(encoding: &'static Encoding, raw: &[u8]) -> String {
@@ -506,7 +553,8 @@ mod tests {
             has_header: true,
             encoding: UTF_8,
             text_column: None,
-            types: Vec::new(),
+            inferred_types: Vec::new(),
+            column_types: Vec::new(),
         }
     }
 
@@ -673,7 +721,7 @@ mod tests {
     fn typed(text_column: &str) -> Config {
         Config {
             text_column: Some(text_column.into()),
-            types: vec![Integer, Text, Number],
+            inferred_types: vec![Integer, Text, Number],
             ..config()
         }
     }
@@ -726,15 +774,120 @@ mod tests {
 
     #[test]
     fn summary_lists_column_types() {
-        let r = run_with(b"id;Text;Betrag\n1;a;2\n", typed("Text")).unwrap();
+        let cfg = Config {
+            column_types: vec![spec("Text=datum")],
+            ..typed("Text")
+        };
+        let r = run_with(b"id;Text;Betrag\n1;a;2\n", cfg).unwrap();
+        let info = |label: &str, ty, explicit| ColumnInfo {
+            label: label.into(),
+            ty,
+            explicit,
+        };
         assert_eq!(
             r.summary.columns,
             [
-                ("'id'".to_string(), Integer),
-                ("'Text'".to_string(), Text),
-                ("'Betrag'".to_string(), Number),
+                info("'id'", Integer, false),
+                info("'Text'", ColumnType::Date, true),
+                info("'Betrag'", Number, false),
             ]
         );
+    }
+
+    fn spec(s: &str) -> ColumnTypeSpec {
+        crate::types::parse_column_type_spec(s).unwrap()
+    }
+
+    #[test]
+    fn without_type_options_nothing_is_type_checked() {
+        let r = run("id;Betrag\nx;abc\n");
+        assert!(r.summary.is_clean());
+        assert!(r.summary.columns.is_empty());
+    }
+
+    #[test]
+    fn explicit_types_without_inference() {
+        let cfg = Config {
+            column_types: vec![spec("Betrag=zahl")],
+            ..config()
+        };
+        let r = run_with(b"id;Betrag\nx;1,5\n2;abc\n", cfg).unwrap();
+        // nur die vorgegebene Spalte wird geprüft, 'x' in id nicht
+        assert_eq!(
+            kinds(&r),
+            [(
+                3,
+                IssueKind::TypeMismatch {
+                    column: "'Betrag'".into(),
+                    value: "abc".into(),
+                    ty: Number,
+                }
+            )]
+        );
+        assert_eq!(r.summary.columns[0].ty, Text);
+        assert!(r.summary.columns[1].explicit);
+    }
+
+    #[test]
+    fn explicit_types_override_inferred_ones() {
+        // erkannt: Betrag = Zahl, id = Ganzzahl; vorgegeben: Betrag = Text, Spalte 1 = Zahl
+        let cfg = Config {
+            column_types: vec![spec("betrag=text"), spec("1=zahl")],
+            ..typed("Text")
+        };
+        let r = run_with(b"id;Text;Betrag\n1,5;a;offen\n", cfg).unwrap();
+        assert!(r.summary.is_clean(), "{:?}", r.issues);
+    }
+
+    #[test]
+    fn explicit_types_guard_repairs() {
+        let cfg = Config {
+            text_column: Some("Text".into()),
+            column_types: vec![spec("Betrag=zahl")],
+            ..config()
+        };
+        let r = run_with(b"id;Text;Betrag\n1;a;b;2\n2;c;3\n3;x;y;z\n", cfg).unwrap();
+        assert_eq!(r.summary.repaired, 1);
+        assert_eq!(r.summary.invalid, 1);
+        assert!(matches!(
+            r.issues.last().unwrap().kind,
+            IssueKind::RepairRejected { .. }
+        ));
+    }
+
+    #[test]
+    fn column_type_resolution_errors() {
+        let unknown = Config {
+            column_types: vec![spec("Preis=zahl")],
+            ..config()
+        };
+        let err = run_with(b"id;Betrag\n1;2\n", unknown).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("--column-type 'Preis' nicht in der Kopfzeile")
+        );
+
+        let too_far = Config {
+            column_types: vec![spec("5=zahl")],
+            ..config()
+        };
+        assert!(run_with(b"id;Betrag\n1;2\n", too_far).is_err());
+
+        // ohne Kopfzeile nur Nummern
+        let by_name = Config {
+            has_header: false,
+            column_types: vec![spec("Betrag=zahl")],
+            ..config()
+        };
+        assert!(run_with(b"1;2\n", by_name).is_err());
+        let by_number = Config {
+            has_header: false,
+            column_types: vec![spec("2=zahl")],
+            ..config()
+        };
+        let r = run_with(b"1;2\n3;x\n", by_number).unwrap();
+        assert_eq!(r.summary.type_warnings, 1);
+        assert_eq!(r.summary.columns[1].label, "2");
     }
 
     #[test]
@@ -748,7 +901,7 @@ mod tests {
         assert_eq!(types, [Integer, Text, Number]);
         let cfg = Config {
             text_column: Some("Beschreibung".into()),
-            types,
+            inferred_types: types,
             ..config()
         };
         let r = run_with(data.as_bytes(), cfg).unwrap();
