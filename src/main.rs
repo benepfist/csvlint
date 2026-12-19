@@ -14,6 +14,7 @@ use csvlint::encoding::{self, Detected, decode_lossy};
 use csvlint::output::OutWriter;
 use csvlint::records::{self, RecordReader};
 use csvlint::report::{Reporter, RunInfo, display_delimiter};
+use csvlint::validator::FileBom;
 use csvlint::{delimiter, types, validator};
 
 /// Größe der Stichprobe für die Erkennung von Kodierung und Trennzeichen.
@@ -50,10 +51,7 @@ fn run(cli: &Cli) -> Result<bool> {
 
     // Kodierung
     let detected = match cli.encoding {
-        Some(encoding) => Detected {
-            encoding,
-            bom_len: encoding::bom_len_for(encoding, &sample),
-        },
+        Some(encoding) => Detected::explicit(encoding, &sample),
         None => encoding::detect(&sample, &mut file)?,
     };
     let source = detected.encoding;
@@ -84,14 +82,8 @@ fn run(cli: &Cli) -> Result<bool> {
             })?;
             let target = cli.out_encoding.unwrap_or(source);
             Some(
-                OutWriter::new(
-                    BufWriter::new(f),
-                    source,
-                    detected.bom_len > 0,
-                    working,
-                    target,
-                )?
-                .with_cr_line_breaks(line_break == b'\r'),
+                OutWriter::new(BufWriter::new(f), source, working, target)
+                    .with_cr_line_breaks(line_break == b'\r'),
             )
         }
         None => None,
@@ -111,7 +103,9 @@ fn run(cli: &Cli) -> Result<bool> {
     let has_header = !cli.no_header;
     let open_records = || -> Result<_> {
         let reader = open_input(&cli.input, detected)?;
-        Ok(RecordReader::new(reader, delimiter, cli.max_record_lines).with_line_break(line_break))
+        Ok(RecordReader::new(reader, delimiter, cli.max_record_lines)
+            .with_line_break(line_break)
+            .with_line_bom_stripping(working == UTF_8))
     };
 
     // Erster Durchlauf (nur mit --type-check): Spaltentypen aus den Daten lernen
@@ -129,6 +123,10 @@ fn run(cli: &Cli) -> Result<bool> {
         text_column: cli.text_column.clone(),
         inferred_types,
         column_types: cli.column_type.clone(),
+        file_bom: detected.bom.map(|bom| FileBom {
+            bom: bom.name(),
+            read_as: detected.bom_mismatch().then(|| source.name()),
+        }),
     };
     let records = open_records()?;
     let summary = validator::validate(records, &config, out.as_mut(), |issue| {

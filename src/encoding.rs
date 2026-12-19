@@ -27,9 +27,31 @@ pub fn parse_encoding(s: &str) -> Result<&'static Encoding, String> {
 /// Ergebnis der Kodierungserkennung.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Detected {
+    /// Kodierung, mit der die Datei gelesen wird.
     pub encoding: &'static Encoding,
-    /// Länge der Byte-Order-Mark am Dateianfang (0 = keine).
+    /// Kodierung, die die Byte-Order-Mark am Dateianfang anzeigt (`None` = keine BOM).
+    pub bom: Option<&'static Encoding>,
+    /// Länge der BOM in Bytes; sie wird beim Lesen übersprungen.
     pub bom_len: usize,
+}
+
+impl Detected {
+    /// Kodierung per `--encoding` vorgegeben. Eine BOM wird trotzdem erkannt und
+    /// übersprungen – auch wenn sie zu einer anderen Kodierung gehört (dann
+    /// ist [`Detected::bom_mismatch`] gesetzt).
+    pub fn explicit(encoding: &'static Encoding, sample: &[u8]) -> Self {
+        let bom = Encoding::for_bom(sample);
+        Self {
+            encoding,
+            bom: bom.map(|(e, _)| e),
+            bom_len: bom.map_or(0, |(_, len)| len),
+        }
+    }
+
+    /// Die BOM gehört zu einer anderen Kodierung als der, mit der gelesen wird.
+    pub fn bom_mismatch(&self) -> bool {
+        self.bom.is_some_and(|b| b != self.encoding)
+    }
 }
 
 /// Ermittelt die Kodierung.
@@ -39,45 +61,26 @@ pub struct Detected {
 /// Fallback Windows-1252 (Obermenge von Latin-1).
 pub fn detect(sample: &[u8], rest: impl Read) -> io::Result<Detected> {
     if let Some((encoding, bom_len)) = Encoding::for_bom(sample) {
-        return Ok(Detected { encoding, bom_len });
-    }
-    if let Some(encoding) = detect_utf16_without_bom(sample) {
         return Ok(Detected {
             encoding,
-            bom_len: 0,
+            bom: Some(encoding),
+            bom_len,
         });
     }
-    let encoding = if is_utf8(rest)? { UTF_8 } else { WINDOWS_1252 };
+    let encoding = match detect_utf16_without_bom(sample) {
+        Some(encoding) => encoding,
+        None if is_utf8(rest)? => UTF_8,
+        None => WINDOWS_1252,
+    };
     Ok(Detected {
         encoding,
+        bom: None,
         bom_len: 0,
     })
 }
 
-/// Länge der BOM, wenn `sample` mit der BOM von `encoding` beginnt.
-pub fn bom_len_for(encoding: &'static Encoding, sample: &[u8]) -> usize {
-    match Encoding::for_bom(sample) {
-        Some((e, len)) if e == encoding => len,
-        _ => 0,
-    }
-}
-
-/// Byte-Order-Mark einer Kodierung (nur Unicode-Kodierungen haben eine).
-pub fn bom_of(encoding: &'static Encoding) -> &'static [u8] {
-    if encoding == UTF_8 {
-        b"\xEF\xBB\xBF"
-    } else if encoding == UTF_16LE {
-        b"\xFF\xFE"
-    } else if encoding == UTF_16BE {
-        b"\xFE\xFF"
-    } else {
-        b""
-    }
-}
-
-pub fn is_utf16(encoding: &'static Encoding) -> bool {
-    encoding == UTF_16LE || encoding == UTF_16BE
-}
+/// UTF-8-Kodierung von U+FEFF (BOM bzw. „zero width no-break space“).
+pub const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// UTF-16 ohne BOM: Text aus überwiegend ASCII hat dann an jeder zweiten
 /// Stelle ein Null-Byte.
@@ -172,10 +175,26 @@ mod tests {
             det(b"\xEF\xBB\xBFa;b\n"),
             Detected {
                 encoding: UTF_8,
+                bom: Some(UTF_8),
                 bom_len: 3
             }
         );
         assert_eq!(det(b"\xFF\xFEa\0;\0").encoding, UTF_16LE);
+        assert_eq!(det(b"a;b\n").bom, None);
+    }
+
+    #[test]
+    fn explicit_encoding_still_finds_bom() {
+        let d = Detected::explicit(UTF_8, b"\xEF\xBB\xBFa;b");
+        assert_eq!(
+            (d.bom, d.bom_len, d.bom_mismatch()),
+            (Some(UTF_8), 3, false)
+        );
+        // UTF-8-BOM, aber als Latin-1 gelesen: BOM wird übersprungen und gemeldet
+        let d = Detected::explicit(WINDOWS_1252, b"\xEF\xBB\xBFa;b");
+        assert_eq!((d.bom, d.bom_len, d.bom_mismatch()), (Some(UTF_8), 3, true));
+        let d = Detected::explicit(WINDOWS_1252, b"a;b");
+        assert_eq!((d.bom, d.bom_len, d.bom_mismatch()), (None, 0, false));
     }
 
     #[test]

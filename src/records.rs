@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{self, BufRead};
 
+use crate::encoding::UTF8_BOM;
 use crate::parse::{Parsed, parse, strip_eol};
 
 /// Ein Element aus der Datei.
@@ -20,6 +21,15 @@ pub enum Item {
     /// `max_lines`). Gemeldet wird nur die erste Zeile; das Lesen setzt in der
     /// folgenden Zeile wieder auf.
     Unclosed { line: u64, raw: Vec<u8> },
+}
+
+impl Item {
+    /// Zeilennummer (Startzeile) des Elements.
+    pub fn line(&self) -> u64 {
+        match self {
+            Item::Empty { line } | Item::Record { line, .. } | Item::Unclosed { line, .. } => *line,
+        }
+    }
 }
 
 /// Zeichen, an dem physische Zeilen getrennt werden.
@@ -82,6 +92,8 @@ pub struct RecordReader<R> {
     line: u64,
     pushback: VecDeque<(u64, Vec<u8>)>,
     eol: EolStats,
+    strip_line_boms: bool,
+    last_had_bom: bool,
 }
 
 impl<R: BufRead> RecordReader<R> {
@@ -94,7 +106,21 @@ impl<R: BufRead> RecordReader<R> {
             line: 0,
             pushback: VecDeque::new(),
             eol: EolStats::default(),
+            strip_line_boms: false,
+            last_had_bom: false,
         }
+    }
+
+    /// UTF-8-BOM (U+FEFF) am Anfang eines Datensatzes entfernen, z.B. aus
+    /// aneinandergehängten Dateien. Nur sinnvoll, wenn der Reader UTF-8 liefert.
+    pub fn with_line_bom_stripping(mut self, yes: bool) -> Self {
+        self.strip_line_boms = yes;
+        self
+    }
+
+    /// Ob beim zuletzt gelieferten Element eine BOM am Zeilenanfang entfernt wurde.
+    pub fn last_had_bom(&self) -> bool {
+        self.last_had_bom
     }
 
     /// Trennzeichen für physische Zeilen setzen (siehe [`detect_line_break`]).
@@ -123,9 +149,14 @@ impl<R: BufRead> RecordReader<R> {
     }
 
     pub fn next_item(&mut self) -> io::Result<Option<Item>> {
-        let Some((line, first)) = self.next_line()? else {
+        self.last_had_bom = false;
+        let Some((line, mut first)) = self.next_line()? else {
             return Ok(None);
         };
+        if self.strip_line_boms && first.starts_with(UTF8_BOM) {
+            first.drain(..UTF8_BOM.len());
+            self.last_had_bom = true;
+        }
         if strip_eol(&first).iter().all(u8::is_ascii_whitespace) {
             return Ok(Some(Item::Empty { line }));
         }
@@ -288,5 +319,36 @@ mod tests {
         // offenes " → Zeilen 2 und 3 werden zurückgelegt und erneut gelesen
         let s = eol("1;\"offen\r\n2;b\r\n3;c\r\n", b'\n');
         assert_eq!(s.crlf, 3);
+    }
+
+    #[test]
+    fn strips_bom_at_record_start() {
+        let data = "a;b\n\u{feff}1;2\n\u{feff}\n3;\"x\n\u{feff}y\"\n";
+        let mut r = RecordReader::new(data.as_bytes(), b';', 100).with_line_bom_stripping(true);
+        let mut got = Vec::new();
+        while let Some(item) = r.next_item().unwrap() {
+            let raw = match item {
+                Item::Record { raw, .. } => String::from_utf8(raw).unwrap(),
+                Item::Empty { .. } => String::new(),
+                Item::Unclosed { raw, .. } => String::from_utf8(raw).unwrap(),
+            };
+            got.push((raw, r.last_had_bom()));
+        }
+        assert_eq!(
+            got,
+            [
+                ("a;b\n".to_string(), false),
+                ("1;2\n".to_string(), true),
+                (String::new(), true), // Zeile nur aus BOM → leer
+                ("3;\"x\n\u{feff}y\"\n".to_string(), false), // im Feld bleibt sie
+            ]
+        );
+
+        // ohne Option bleibt die BOM Inhalt
+        let mut r = RecordReader::new("\u{feff}1;2\n".as_bytes(), b';', 100);
+        assert!(
+            matches!(r.next_item().unwrap(), Some(Item::Record { raw, .. }) if raw.starts_with(UTF8_BOM))
+        );
+        assert!(!r.last_had_bom());
     }
 }

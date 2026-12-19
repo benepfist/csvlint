@@ -81,6 +81,9 @@ impl Reporter {
                 summary.empty_lines
             )?;
         }
+        if summary.stray_boms > 0 {
+            writeln!(w, "BOM im Dateiinneren: {} (entfernt)", summary.stray_boms)?;
+        }
         if !summary.columns.is_empty() {
             writeln!(w, "Spaltentypen:")?;
             for c in &summary.columns {

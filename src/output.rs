@@ -1,15 +1,16 @@
 //! Schreibt die bereinigte Datei (`--out`).
 //!
 //! Ohne Umkodierung werden die Originalbytes jeder gültigen Zeile übernommen
-//! (inkl. Anführungszeichen und BOM). Einzige Änderung: Zeilenenden werden
-//! immer in Linux-Zeilenenden (LF) umgewandelt.
+//! (inkl. Anführungszeichen). Geändert wird nur:
+//! - Zeilenenden werden immer in Linux-Zeilenenden (LF) umgewandelt,
+//! - die Datei wird immer ohne Byte-Order-Mark (BOM) geschrieben.
 
 use std::borrow::Cow;
 use std::io::{self, Write};
 
 use encoding_rs::Encoding;
 
-use crate::encoding::{bom_of, decode_lossy, encode, is_utf16};
+use crate::encoding::{decode_lossy, encode};
 
 pub struct OutWriter<W: Write> {
     w: W,
@@ -22,27 +23,23 @@ pub struct OutWriter<W: Write> {
 }
 
 impl<W: Write> OutWriter<W> {
-    /// * `source` – Kodierung der Eingabedatei, `had_bom` ob sie eine BOM hatte
+    /// * `source` – Kodierung der Eingabedatei
     /// * `working` – Kodierung der Datensatz-Bytes (UTF-8, falls die Eingabe
     ///   beim Lesen umkodiert wurde, z.B. bei UTF-16)
-    /// * `target` – gewünschte Kodierung der Ausgabe
+    /// * `target` – gewünschte Kodierung der Ausgabe (auch UTF-16 ohne BOM)
     pub fn new(
-        mut w: W,
+        w: W,
         source: &'static Encoding,
-        had_bom: bool,
         working: &'static Encoding,
         target: &'static Encoding,
-    ) -> io::Result<Self> {
+    ) -> Self {
         let passthrough = target == source && working == source;
-        if had_bom || is_utf16(target) {
-            w.write_all(bom_of(target))?;
-        }
-        Ok(Self {
+        Self {
             w,
             working,
             target: (!passthrough).then_some(target),
             cr_line_breaks: false,
-        })
+        }
     }
 
     /// Einzelne `\r` als Zeilenende behandeln und ebenfalls in LF umwandeln
@@ -105,19 +102,19 @@ mod tests {
     use encoding_rs::{UTF_8, UTF_16LE, WINDOWS_1252};
 
     #[test]
-    fn passthrough_keeps_bytes_and_bom() {
-        let mut out = OutWriter::new(Vec::new(), UTF_8, true, UTF_8, UTF_8).unwrap();
+    fn passthrough_keeps_bytes_without_bom() {
+        let mut out = OutWriter::new(Vec::new(), UTF_8, UTF_8, UTF_8);
         let raw = b"\"a\";b\n";
         let prepared = out.prepare(raw).unwrap();
         assert!(matches!(prepared, Cow::Borrowed(_)));
         let prepared = prepared.into_owned();
         out.write(&prepared).unwrap();
-        assert_eq!(out.finish().unwrap(), b"\xEF\xBB\xBF\"a\";b\n");
+        assert_eq!(out.finish().unwrap(), b"\"a\";b\n");
     }
 
     #[test]
     fn line_endings_are_converted_to_lf() {
-        let out = OutWriter::new(Vec::new(), UTF_8, false, UTF_8, UTF_8).unwrap();
+        let out = OutWriter::new(Vec::new(), UTF_8, UTF_8, UTF_8);
         // CRLF auch innerhalb eines maskierten Felds; einzelnes \r bleibt
         assert_eq!(
             out.prepare(b"1;\"a\r\nb\";c\rd\r\n").unwrap().as_ref(),
@@ -132,13 +129,13 @@ mod tests {
 
     #[test]
     fn line_endings_are_converted_before_encoding() {
-        let out = OutWriter::new(Vec::new(), UTF_16LE, true, UTF_8, UTF_16LE).unwrap();
+        let out = OutWriter::new(Vec::new(), UTF_16LE, UTF_8, UTF_16LE);
         assert_eq!(out.prepare(b"a\r\n").unwrap().as_ref(), b"a\0\n\0");
     }
 
     #[test]
     fn converts_latin1_to_utf8() {
-        let out = OutWriter::new(Vec::new(), WINDOWS_1252, false, WINDOWS_1252, UTF_8).unwrap();
+        let out = OutWriter::new(Vec::new(), WINDOWS_1252, WINDOWS_1252, UTF_8);
         assert_eq!(
             out.prepare(b"Gr\xf6\xdfe\n").unwrap().as_ref(),
             "Größe\n".as_bytes()
@@ -148,14 +145,14 @@ mod tests {
     #[test]
     fn utf16_input_is_written_back_as_utf16() {
         // UTF-16-Eingabe wird intern als UTF-8 verarbeitet
-        let out = OutWriter::new(Vec::new(), UTF_16LE, true, UTF_8, UTF_16LE).unwrap();
+        let out = OutWriter::new(Vec::new(), UTF_16LE, UTF_8, UTF_16LE);
         assert_eq!(out.prepare(b"a\n").unwrap().as_ref(), b"a\0\n\0");
-        assert_eq!(out.finish().unwrap(), b"\xFF\xFE");
+        assert!(out.finish().unwrap().is_empty(), "keine BOM");
     }
 
     #[test]
     fn unmappable_character() {
-        let out = OutWriter::new(Vec::new(), UTF_8, false, UTF_8, WINDOWS_1252).unwrap();
+        let out = OutWriter::new(Vec::new(), UTF_8, UTF_8, WINDOWS_1252);
         assert!(out.prepare("日本\n".as_bytes()).is_none());
     }
 }

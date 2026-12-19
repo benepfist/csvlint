@@ -16,7 +16,7 @@ csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <K
 | `<DATEI>` | zu prüfende CSV-Datei |
 | `-d`, `--delimiter` | Trennzeichen (`,` `;` `\|` `tab` …); ohne Angabe automatische Erkennung |
 | `-e`, `--encoding` | Kodierung der Eingabe (`utf8`, `latin1`, `windows-1252`, `utf16`, …); ohne Angabe automatische Erkennung |
-| `-o`, `-out`, `--out` | schreibt eine neue Datei ohne fehlerhafte Zeilen; gültige Zeilen bleiben **byte-genau unverändert**, nur die Zeilenenden werden zu LF |
+| `-o`, `-out`, `--out` | schreibt eine neue Datei ohne fehlerhafte Zeilen; gültige Zeilen bleiben **byte-genau unverändert**, nur die Zeilenenden werden zu LF; immer **ohne BOM** |
 | `--out-encoding` | Kodierung der `--out`-Datei (Standard: wie die Eingabe) – Konvertierung |
 | `-r`, `-report`, `--report` | schreibt den Bericht in eine Datei statt nach stdout |
 | `-t`, `--text-column` | Freitext-Spalte (Name oder Nummer ab 1) für die Reparatur nicht maskierter Trennzeichen |
@@ -28,9 +28,9 @@ csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <K
 Alle langen Optionen funktionieren auch mit einem Bindestrich (`-out`, `-report`,
 `-encoding` …); sie werden vor clap umgeschrieben (`cli::normalize_args`).
 
-**Exit-Codes:** `0` fehlerfrei · `1` Fehler oder Warnungen (fehlerhafte, reparierte Zeilen, Typ-Abweichungen) ·
+**Exit-Codes:** `0` fehlerfrei · `1` Fehler oder Warnungen (fehlerhafte, reparierte Zeilen, Typ-Abweichungen, Zeilenenden, BOM) ·
 `2` Laufzeitfehler (Datei fehlt, unbekannte Spalte …). Leere Zeilen beeinflussen
-den Exit-Code nicht; Zeilenenden ungleich LF sind eine Warnung (Exit-Code 1).
+den Exit-Code nicht; Zeilenenden ungleich LF und BOMs sind Warnungen (Exit-Code 1).
 
 ## Architektur
 
@@ -41,10 +41,10 @@ src/
   encoding.rs   Kodierung erkennen, BOM, strikt dekodieren, kodieren (inkl. UTF-16)
   delimiter.rs  Trennzeichen erkennen
   parse.rs      Zerlegung eines Datensatzes in Felder (RFC 4180) mit Quote-Fehlern
-  records.rs    physische Zeilen → Datensätze (mehrzeilige Felder, leere Zeilen, Wiederaufsetzen, Zeilenenden zählen)
+  records.rs    physische Zeilen → Datensätze (mehrzeilige Felder, leere Zeilen, Wiederaufsetzen, Zeilenenden zählen, BOM am Zeilenanfang entfernen)
   types.rs      Spaltentypen: Vorgaben parsen, lernen (1. Durchlauf), Werte prüfen
   validator.rs  Prüfungen, Reparatur der Freitext-Spalte (2. Durchlauf)
-  output.rs     --out: Originalbytes durchreichen oder umkodieren, Zeilenenden → LF
+  output.rs     --out: Originalbytes durchreichen oder umkodieren, Zeilenenden → LF, ohne BOM
   report.rs     Textbericht und Zusammenfassung
 tests/cli.rs    End-to-End-Tests des Binaries
 ```
@@ -57,18 +57,18 @@ tests/cli.rs    End-to-End-Tests des Binaries
 - **Crates:** `clap`, `anyhow`, `encoding_rs`, `encoding_rs_io`.
 
 ### Kodierung
-1. `--encoding` gesetzt → diese Kodierung (eine passende BOM wird übersprungen).
+1. `--encoding` gesetzt → diese Kodierung. Eine BOM wird trotzdem erkannt und
+   übersprungen, auch wenn sie zu einer anderen Kodierung gehört (Warnung).
 2. sonst: BOM (UTF-8, UTF-16LE/BE) → UTF-16 ohne BOM (Null-Byte-Muster) →
    ganze Datei gültiges UTF-8 → sonst **Windows-1252** (Obermenge von Latin-1).
 
 ASCII-kompatible Kodierungen werden byteweise verarbeitet. Andere (UTF-16 …)
 werden beim Lesen nach UTF-8 umkodiert und für `--out` zurückkodiert.
 
-`--out`: ohne `--out-encoding` werden die Originalbytes geschrieben (inkl. BOM).
-Zeilenenden werden dabei immer in LF umgewandelt (siehe „Zeilenenden“).
-Mit Konvertierung wird eine BOM geschrieben, wenn die Quelle eine hatte oder das
-Ziel UTF-16 ist. Nicht darstellbare Zeichen → Zeile wird als Fehler gemeldet und
-nicht geschrieben.
+`--out`: ohne `--out-encoding` werden die Originalbytes geschrieben. Zeilenenden
+werden dabei immer in LF umgewandelt (siehe „Zeilenenden“), und die Datei wird
+immer **ohne BOM** geschrieben (siehe „Byte-Order-Mark“), auch bei UTF-16.
+Nicht darstellbare Zeichen → Zeile wird als Fehler gemeldet und nicht geschrieben.
 
 ### Prüfungen
 | Befund | Schwere | in `--out` |
@@ -83,6 +83,8 @@ nicht geschrieben.
 | Wert passt nicht zum Spaltentyp | Warnung | ja |
 | Zeichen in `--out-encoding` nicht darstellbar | Fehler | nein |
 | Zeilenenden nicht LF (CRLF, CR) – **einmal pro Datei** | Warnung | ja, mit LF |
+| BOM am Dateianfang (auch: passt nicht zu `--encoding`) – einmal pro Datei | Warnung | ja, ohne BOM |
+| BOM (U+FEFF) am Anfang einer späteren Zeile | Warnung | ja, BOM entfernt |
 
 ### Nicht maskierte Trennzeichen in Freitext
 Ohne `--text-column`: Zeilen mit zu vielen Feldern werden mit dem Hinweis auf ein
@@ -146,6 +148,18 @@ CR-Dateien: Enthält die Stichprobe kein `\n`, aber `\r`, werden physische
 Zeilen an `\r` getrennt. Sonst bleibt ein einzelnes `\r` mitten in einer Zeile
 normaler Inhalt.
 
+### Byte-Order-Mark (BOM)
+- **Am Dateianfang:** wird erkannt (UTF-8, UTF-16LE/BE), beim Lesen übersprungen
+  und als Warnung gemeldet. Die Zusammenfassung zeigt `Kodierung: UTF-8 mit BOM`.
+- **Passt nicht zu `--encoding`** (z.B. UTF-8-BOM, gelesen als Latin-1): Die BOM
+  wird trotzdem übersprungen – früher landete sie als `ï»¿` im ersten
+  Spaltennamen – und mit beiden Kodierungen gemeldet.
+- **Am Anfang einer späteren Zeile** (typisch für aneinandergehängte Dateien,
+  oder doppelte BOM am Dateianfang): wird entfernt und pro Zeile gemeldet. Nur
+  am Anfang eines Datensatzes; innerhalb mehrzeiliger Felder bleibt U+FEFF Inhalt.
+  Gilt, wenn intern UTF-8 verarbeitet wird (UTF-8- und UTF-16-Dateien).
+- `--out` schreibt **nie** eine BOM.
+
 ### Wiederaufsetzen bei offenem Anführungszeichen
 Ein Feld in Anführungszeichen darf Zeilenumbrüche enthalten. Bleibt es bis zum
 Dateiende oder `--max-record-lines` offen, wird nur die erste Zeile als Fehler
@@ -162,6 +176,8 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
    Plausibilitätsprüfung reparierter Zeilen; opt-in über `--type-check` und
    `--column-type`
 2c. **Zeilenenden** ✅ – Erkennung LF/CRLF/CR, Warnung, `--out` schreibt LF
+2d. **BOM** ✅ – Warnung bei BOM am Dateianfang, BOM-Konflikt mit `--encoding`,
+   BOM im Dateiinneren; `--out` immer ohne BOM
 3. **Ausgabe**
    - `--format text|json|csv` für den Bericht
    - `--max-errors N` / `--quiet`
@@ -185,6 +201,8 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
 - Ohne Typprüfung werden Reparaturen über `--text-column` ungeprüft übernommen.
 - Zeilenenden ungleich LF sind eine Warnung (eine pro Datei); `--out` wandelt
   sie immer in LF um. Das ersetzt für Zeilenenden die byte-genaue Übernahme.
+- `--out` wird immer ohne BOM geschrieben, auch bei `--out-encoding utf16`.
+  BOMs sind Warnungen (Exit-Code 1).
 
 ## Bekannte Grenzen
 - Die Reparatur bleibt eine Heuristik: Passen nach dem Zusammenführen zufällig
@@ -202,3 +220,5 @@ fehlerhaftes `"` verschluckt so nicht den Rest der Datei.
   noch in `--out` ergänzt.
 - Bei LF/CRLF-Dateien bleibt ein einzelnes `\r` mitten in einer Zeile unverändert
   und wird nicht gemeldet.
+- UTF-16-Ausgabe ohne BOM: Programme ohne Erkennung (z.B. Excel) lesen sie evtl.
+  nicht richtig; csvlint selbst erkennt UTF-16 auch ohne BOM.

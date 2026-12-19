@@ -108,12 +108,71 @@ fn utf16_input_with_conversion_and_repair() {
     );
     assert!(report.contains("UTF-16LE mit BOM (erkannt)"), "{report}");
     assert!(report.contains("TAB (erkannt)"), "{report}");
+    assert!(
+        report.contains("Zeile 1 [Warnung]: Datei beginnt mit Byte-Order-Mark (BOM, UTF-16LE)"),
+        "{report}"
+    );
 
-    // UTF-8 mit BOM, weil die Quelle eine BOM hatte
+    // UTF-8 ohne BOM, obwohl die Quelle eine hatte
     assert_eq!(
         fs::read(&out).unwrap(),
-        "\u{feff}id\tText\tWert\n1\tÄpfel\t3\n2\t\"Birnen\tgrün\"\t4\n".as_bytes()
+        "id\tText\tWert\n1\tÄpfel\t3\n2\t\"Birnen\tgrün\"\t4\n".as_bytes()
     );
+}
+
+#[test]
+fn utf8_bom_is_reported_and_not_written() {
+    let dir = tmp("bom");
+    let input = dir.join("in.csv");
+    let out = dir.join("out.csv");
+    // BOM am Anfang und eine weitere vor einer angehängten zweiten Datei
+    fs::write(&input, "\u{feff}id;Name\n1;Ä\n\u{feff}2;Ö\n").unwrap();
+
+    let o = csvlint(&[input.as_os_str(), "-out".as_ref(), out.as_os_str()]);
+    assert_eq!(o.status.code(), Some(1));
+    let report = stdout(&o);
+    assert!(
+        report.contains("Zeile 1 [Warnung]: Datei beginnt mit Byte-Order-Mark (BOM, UTF-8); --out schreibt ohne BOM"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Zeile 3 [Warnung]: Byte-Order-Mark (U+FEFF) am Zeilenanfang entfernt"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Kodierung:         UTF-8 mit BOM (erkannt)"),
+        "{report}"
+    );
+    assert!(report.contains("BOM im Dateiinneren: 1"), "{report}");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "id;Name\n1;Ä\n2;Ö\n");
+}
+
+#[test]
+fn bom_not_matching_explicit_encoding_is_skipped() {
+    let dir = tmp("bommismatch");
+    let input = dir.join("in.csv");
+    let out = dir.join("out.csv");
+    // UTF-8-BOM, aber als Latin-1 gelesen: früher landete "ï»¿" im Spaltennamen
+    fs::write(&input, b"\xEF\xBB\xBFid;Ort\n1;K\xf6ln\n").unwrap();
+
+    let o = csvlint(&[
+        input.as_os_str(),
+        "-e".as_ref(),
+        "latin1".as_ref(),
+        "-c".as_ref(),
+        "id=ganzzahl".as_ref(),
+        "-out".as_ref(),
+        out.as_os_str(),
+    ]);
+    let report = stdout(&o);
+    assert!(
+        report.contains(
+            "Datei beginnt mit Byte-Order-Mark für UTF-8, wird aber als windows-1252 gelesen (--encoding); BOM wird übersprungen"
+        ),
+        "{report}"
+    );
+    assert!(report.contains("'id': Ganzzahl (vorgegeben)"), "{report}");
+    assert_eq!(fs::read(&out).unwrap(), b"id;Ort\n1;K\xf6ln\n");
 }
 
 #[test]

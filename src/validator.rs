@@ -26,6 +26,17 @@ pub struct Config {
     pub inferred_types: Vec<ColumnType>,
     /// Vorgegebene Spaltentypen (`--column-type`); haben Vorrang.
     pub column_types: Vec<ColumnTypeSpec>,
+    /// BOM am Dateianfang (bereits übersprungen), für den Bericht.
+    pub file_bom: Option<FileBom>,
+}
+
+/// BOM am Dateianfang.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileBom {
+    /// Kodierung, die die BOM anzeigt
+    pub bom: &'static str,
+    /// gesetzt, wenn die Datei mit einer anderen Kodierung gelesen wird (`--encoding`)
+    pub read_as: Option<&'static str>,
 }
 
 /// Spalte mit Typ, für die Zusammenfassung.
@@ -89,6 +100,10 @@ pub enum IssueKind {
     /// Die Datei verwendet nicht (nur) Linux-Zeilenenden (LF). Einmal pro
     /// Datei gemeldet, an der ersten betroffenen Zeile.
     LineEndings { crlf: u64, cr: u64, total: u64 },
+    /// Datei beginnt mit einer Byte-Order-Mark.
+    FileBom(FileBom),
+    /// BOM (U+FEFF) am Anfang einer späteren Zeile, wurde entfernt.
+    StrayBom,
 }
 
 impl IssueKind {
@@ -97,7 +112,9 @@ impl IssueKind {
             IssueKind::EmptyLine => Severity::Info,
             IssueKind::Repaired { .. }
             | IssueKind::TypeMismatch { .. }
-            | IssueKind::LineEndings { .. } => Severity::Warning,
+            | IssueKind::LineEndings { .. }
+            | IssueKind::FileBom(_)
+            | IssueKind::StrayBom => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -164,6 +181,23 @@ impl fmt::Display for IssueKind {
                     parts.join(", ")
                 )
             }
+            IssueKind::FileBom(FileBom { bom, read_as: None }) => write!(
+                f,
+                "Datei beginnt mit Byte-Order-Mark (BOM, {bom}); --out schreibt ohne BOM"
+            ),
+            IssueKind::FileBom(FileBom {
+                bom,
+                read_as: Some(encoding),
+            }) => write!(
+                f,
+                "Datei beginnt mit Byte-Order-Mark für {bom}, wird aber als {encoding} \
+                 gelesen (--encoding); BOM wird übersprungen"
+            ),
+            IssueKind::StrayBom => write!(
+                f,
+                "Byte-Order-Mark (U+FEFF) am Zeilenanfang entfernt \
+                 (evtl. aneinandergehängte Dateien)"
+            ),
         }
     }
 }
@@ -193,6 +227,10 @@ pub struct Summary {
     pub header_errors: u64,
     /// Zeilenenden der Datei
     pub eol: EolStats,
+    /// BOM am Dateianfang (0/1)
+    pub file_bom: u64,
+    /// BOMs am Anfang späterer Zeilen
+    pub stray_boms: u64,
     /// Spalten mit Typ; leer, wenn keine Typprüfung aktiv war
     pub columns: Vec<ColumnInfo>,
 }
@@ -205,6 +243,8 @@ impl Summary {
             && self.type_warnings == 0
             && self.header_errors == 0
             && self.eol.non_lf() == 0
+            && self.file_bom == 0
+            && self.stray_boms == 0
     }
 }
 
@@ -305,10 +345,19 @@ pub fn validate<R: BufRead, W: Write>(
         })
     };
 
+    if let Some(bom) = config.file_bom {
+        summary.file_bom = 1;
+        report(1, IssueKind::FileBom(bom), b"")?;
+    }
+
     while let Some(item) = records
         .next_item()
         .context("Eingabedatei konnte nicht gelesen werden")?
     {
+        if records.last_had_bom() {
+            summary.stray_boms += 1;
+            report(item.line(), IssueKind::StrayBom, b"")?;
+        }
         let (line, raw, parsed) = match item {
             Item::Empty { line } => {
                 summary.empty_lines += 1;
@@ -568,14 +617,14 @@ mod tests {
     }
 
     fn run_with(data: &[u8], config: Config) -> Result<Run> {
-        let reader = RecordReader::new(data, config.delimiter, 100);
+        let reader = RecordReader::new(data, config.delimiter, 100)
+            .with_line_bom_stripping(config.encoding == UTF_8);
         let mut out = OutWriter::new(
             Vec::new(),
             config.encoding,
-            false,
             config.encoding,
             config.encoding,
-        )?;
+        );
         let mut issues = Vec::new();
         let summary = validate(reader, &config, Some(&mut out), |i| {
             issues.push(i.clone());
@@ -596,6 +645,7 @@ mod tests {
             text_column: None,
             inferred_types: Vec::new(),
             column_types: Vec::new(),
+            file_bom: None,
         }
     }
 
@@ -1004,5 +1054,55 @@ mod tests {
                 .unwrap()
                 .contains("6;\"Schraube; verzinkt\";0,10\n")
         );
+    }
+
+    #[test]
+    fn file_bom_is_reported_once() {
+        let cfg = Config {
+            file_bom: Some(FileBom {
+                bom: "UTF-8",
+                read_as: None,
+            }),
+            ..config()
+        };
+        let r = run_with(b"a;b\n1;2\n", cfg).unwrap();
+        assert_eq!(
+            kinds(&r),
+            [(
+                1,
+                IssueKind::FileBom(FileBom {
+                    bom: "UTF-8",
+                    read_as: None
+                })
+            )]
+        );
+        assert_eq!(r.issues[0].kind.severity(), Severity::Warning);
+        assert_eq!(r.summary.file_bom, 1);
+        assert!(!r.summary.is_clean());
+        assert_eq!(r.out, b"a;b\n1;2\n");
+    }
+
+    #[test]
+    fn stray_boms_are_reported_and_removed() {
+        // zwei aneinandergehängte Dateien, die zweite mit eigener BOM und Kopfzeile
+        let data = "a;b\n1;2\n\u{feff}a;b\n3;4\n";
+        let r = run(data);
+        assert_eq!(r.summary.stray_boms, 1);
+        assert_eq!(kinds(&r), [(3, IssueKind::StrayBom)]);
+        assert_eq!(r.issues[0].kind.severity(), Severity::Warning);
+        // BOM ist weg; die doppelte Kopfzeile ist hier ein normaler Datensatz
+        assert_eq!(r.out, b"a;b\n1;2\na;b\n3;4\n");
+    }
+
+    #[test]
+    fn bom_in_header_does_not_break_column_names() {
+        // doppelte BOM am Dateianfang: die zweite steht vor dem ersten Spaltennamen
+        let cfg = Config {
+            column_types: vec![spec("id=ganzzahl")],
+            ..config()
+        };
+        let r = run_with("\u{feff}id;b\n1;2\n".as_bytes(), cfg).unwrap();
+        assert_eq!(kinds(&r), [(1, IssueKind::StrayBom)]);
+        assert_eq!(r.summary.columns[0].label, "'id'");
     }
 }
