@@ -1,7 +1,7 @@
 //! Automatische Erkennung des Trennzeichens.
 
 /// Kandidaten in Prioritätsreihenfolge (bei Gleichstand gewinnt der frühere).
-pub const CANDIDATES: [u8; 4] = *b",;\t|";
+pub const CANDIDATES: [u8; 5] = *b",;\t|~";
 
 /// Maximale Anzahl Zeilen, die für die Erkennung betrachtet werden.
 const MAX_LINES: usize = 50;
@@ -86,6 +86,7 @@ mod tests {
     fn delimiter_parsing() {
         assert_eq!(parse_delimiter(";"), Ok(b';'));
         assert_eq!(parse_delimiter("tab"), Ok(b'\t'));
+        assert_eq!(parse_delimiter("~"), Ok(b'~'));
         assert!(parse_delimiter(";;").is_err());
         assert!(parse_delimiter("").is_err());
         assert!(parse_delimiter("\"").is_err());
@@ -97,7 +98,15 @@ mod tests {
         assert_eq!(detect(b"a;b;c\r\n1;2;3\r\n"), Some(b';'));
         assert_eq!(detect(b"a\tb\n1\t2\n"), Some(b'\t'));
         assert_eq!(detect(b"a|b\n1|2\n"), Some(b'|'));
+        assert_eq!(detect(b"a~b~c\n1~2~3\n"), Some(b'~'));
         assert_eq!(detect(b"a;b;c\r1;2;3\r4;5;6\r"), Some(b';'));
+    }
+
+    #[test]
+    fn tilde_in_text_does_not_win() {
+        // Tilde nur vereinzelt im Text (z.B. "~5 min"), Komma ist das Trennzeichen
+        let data = b"id,dauer,notiz\n1,~5 min,kurz\n2,10 min,lang\n3,~2 min,x~y\n";
+        assert_eq!(detect(data), Some(b','));
     }
 
     #[test]

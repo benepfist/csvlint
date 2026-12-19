@@ -127,7 +127,7 @@ Spaltentypen:
 | Option | Bedeutung |
 |---|---|
 | `<DATEI>` | zu prüfende CSV-Datei |
-| `-d`, `--delimiter <ZEICHEN>` | Trennzeichen, z.B. `,` `;` `\|` oder `tab`. Ohne Angabe: automatisch |
+| `-d`, `--delimiter <ZEICHEN>` | Trennzeichen, z.B. `,` `;` `\|` `~` oder `tab`. Ohne Angabe: automatisch |
 | `-e`, `--encoding <KODIERUNG>` | Kodierung der Eingabe, z.B. `utf8`, `latin1`, `windows-1252`, `utf16`. Ohne Angabe: automatisch |
 | `-o`, `--out <DATEI>` | bereinigte Datei ohne fehlerhafte Zeilen schreiben |
 | `--out-encoding <KODIERUNG>` | Kodierung der `--out`-Datei (Standard: wie die Eingabe) |
@@ -180,7 +180,7 @@ wieder auf.
 
 - **Kodierung:** BOM → UTF-16 ohne BOM → gültiges UTF-8 (ganze Datei) → sonst
   Windows-1252 (deckt Latin-1 ab). Mit `-e` vorgeben, wenn die Erkennung danebenliegt.
-- **Trennzeichen:** `,` `;` TAB `|` – gewählt wird das Zeichen, das in den ersten
+- **Trennzeichen:** `,` `;` TAB `|` `~` – gewählt wird das Zeichen, das in den ersten
   Zeilen am gleichmäßigsten vorkommt; Zeichen in Anführungszeichen zählen nicht.
 - **Zeilenenden:** LF, CRLF und CR (klassisches Mac OS) werden erkannt.
 

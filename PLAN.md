@@ -14,7 +14,7 @@ csvlint <DATEI> [-d <ZEICHEN>] [-e <KODIERUNG>] [-out <DATEI> [--out-encoding <K
 | Parameter | Bedeutung |
 |---|---|
 | `<DATEI>` | zu prüfende CSV-Datei |
-| `-d`, `--delimiter` | Trennzeichen (`,` `;` `\|` `tab` …); ohne Angabe automatische Erkennung |
+| `-d`, `--delimiter` | Trennzeichen (`,` `;` `\|` `~` `tab` …); ohne Angabe automatische Erkennung |
 | `-e`, `--encoding` | Kodierung der Eingabe (`utf8`, `latin1`, `windows-1252`, `utf16`, …); ohne Angabe automatische Erkennung |
 | `-o`, `-out`, `--out` | schreibt eine neue Datei ohne fehlerhafte Zeilen; gültige Zeilen bleiben **byte-genau unverändert**, nur die Zeilenenden werden zu LF; immer **ohne BOM** |
 | `--out-encoding` | Kodierung der `--out`-Datei (Standard: wie die Eingabe) – Konvertierung |

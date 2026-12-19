@@ -19,7 +19,7 @@ pub struct Cli {
     /// Zu prüfende CSV-Datei
     pub input: PathBuf,
 
-    /// Trennzeichen (z.B. ',' ';' '|' oder 'tab'). Ohne Angabe wird es automatisch erkannt.
+    /// Trennzeichen (z.B. ',' ';' '|' '~' oder 'tab'). Ohne Angabe wird es automatisch erkannt.
     #[arg(short = 'd', long, value_parser = parse_delimiter)]
     pub delimiter: Option<u8>,
 

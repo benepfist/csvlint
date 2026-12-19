@@ -22,6 +22,7 @@ pub enum DelimiterChoice {
     Semicolon,
     Tab,
     Pipe,
+    Tilde,
 }
 
 impl DelimiterChoice {
@@ -32,6 +33,7 @@ impl DelimiterChoice {
             Self::Semicolon => Some(b';'),
             Self::Tab => Some(b'\t'),
             Self::Pipe => Some(b'|'),
+            Self::Tilde => Some(b'~'),
         }
     }
 }
@@ -43,6 +45,7 @@ impl Choice for DelimiterChoice {
         Self::Semicolon,
         Self::Tab,
         Self::Pipe,
+        Self::Tilde,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -51,6 +54,7 @@ impl Choice for DelimiterChoice {
             Self::Semicolon => ";",
             Self::Tab => "Tab",
             Self::Pipe => "|",
+            Self::Tilde => "~",
         }
     }
 }
