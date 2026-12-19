@@ -26,7 +26,7 @@ pub struct Cli {
     pub encoding: Option<&'static Encoding>,
 
     /// Schreibt eine bereinigte Datei ohne fehlerhafte Zeilen.
-    /// Gültige Zeilen werden unverändert übernommen.
+    /// Gültige Zeilen werden byte-genau übernommen, nur mit LF-Zeilenenden und ohne BOM.
     #[arg(short = 'o', long, value_name = "DATEI")]
     pub out: Option<PathBuf>,
 

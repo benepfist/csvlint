@@ -1,0 +1,221 @@
+# csvlint
+
+Kommandozeilen-Werkzeug in Rust, das CSV-Dateien prüft, fehlerhafte Zeilen meldet
+und auf Wunsch eine bereinigte Kopie schreibt.
+
+- erkennt **Trennzeichen**, **Zeichenkodierung**, **Zeilenenden** und **BOM** automatisch
+- findet falsche Feldanzahl, fehlerhafte Anführungszeichen und ungültige Zeichen
+- repariert **nicht maskierte Trennzeichen** in Freitext-Spalten
+- prüft auf Wunsch **Spaltentypen** (Ganzzahl, Zahl, Datum)
+- schreibt gültige Zeilen **byte-genau** in eine neue Datei – mit Linux-Zeilenenden und ohne BOM
+- ein einzelnes Binary ohne Abhängigkeiten für Windows und Linux
+
+## Installation
+
+### Fertiges Binary
+
+Auf der Release-Seite des Repositorys liegen Archive für
+
+| Plattform | Datei |
+|---|---|
+| Linux x86_64 (statisch, jede Distribution) | `csvlint-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` |
+| Windows x86_64 | `csvlint-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
+
+Zu jedem Archiv gibt es eine `.sha256`-Datei mit der Prüfsumme. Das Binary
+`csvlint` bzw. `csvlint.exe` auspacken und in einen Ordner im `PATH` legen.
+
+### Aus dem Quellcode
+
+Voraussetzung: [Rust](https://rustup.rs) (stable).
+
+```sh
+cargo build --release
+# → target/release/csvlint(.exe)
+```
+
+Linux-Binary unter Windows bauen (statisch gegen musl, ohne zusätzlichen Linker):
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+# → target/x86_64-unknown-linux-musl/release/csvlint
+```
+
+## Schnellstart
+
+```sh
+# Datei prüfen, Bericht auf stdout
+csvlint daten.csv
+
+# bereinigte Datei schreiben, Bericht in eine Datei
+csvlint daten.csv -out sauber.csv -report bericht.txt
+
+# Trennzeichen und Kodierung vorgeben
+csvlint daten.csv -d ";" -e latin1
+
+# nicht maskierte Trennzeichen in der Spalte "Beschreibung" reparieren,
+# Betrag und Datum auf ihren Typ prüfen
+csvlint daten.csv -t Beschreibung -c Betrag=zahl,Datum=datum -out sauber.csv
+```
+
+Lange Optionen funktionieren mit einem oder zwei Bindestrichen:
+`-out` und `--out` sind gleichwertig.
+
+## Beispiel
+
+Für [`examples/beispiel.csv`](examples/beispiel.csv):
+
+```
+$ csvlint examples/beispiel.csv -t Beschreibung -c Betrag=zahl,Datum=datum
+Zeile 3 [Warnung]: nicht maskiertes Trennzeichen in Spalte 'Beschreibung': 3 Felder zusammengeführt | 2;Schraube; verzinkt; M8;0,10;02.03.2026
+Zeile 4 [Hinweis]: leere Zeile übersprungen
+Zeile 5 [Fehler]: erwartet 4 Felder, gefunden 5; Reparatur über Spalte 'Beschreibung' verworfen, da 'viele' in Spalte 'Betrag' kein Wert vom Typ Zahl ist | 3;Fehler;zu;viele;03.03.2026
+Zeile 6 [Fehler]: Anführungszeichen in Feld 2 nicht korrekt maskiert | 4;"er sagte "nein"";7;04.03.2026
+Zeile 7 [Fehler]: Anführungszeichen wird nicht geschlossen | 5;"nicht geschlossen;8;05.03.2026
+Zeile 10 [Warnung]: 'gestern' in Spalte 'Datum' ist kein Wert vom Typ Datum | 8;Dübel;0,05;gestern
+Zeile 1 [Hinweis]: Zeilenenden nicht im Linux-Format (LF): CRLF (Windows) in 12 von 12 Zeilen (--out schreibt LF)
+
+Kodierung:         UTF-8 (erkannt)
+Trennzeichen:      ';' (erkannt)
+Zeilenenden:       CRLF (Windows)
+Datensätze:        10
+  gültig:          6
+    davon mit Typ-Warnung: 1
+  repariert:       1
+  fehlerhaft:      3
+Leere Zeilen:      1 (übersprungen)
+Spaltentypen:
+  'id': nicht geprüft
+  'Beschreibung': nicht geprüft
+  'Betrag': Zahl (vorgegeben)
+  'Datum': Datum (vorgegeben)
+```
+
+## Optionen
+
+| Option | Bedeutung |
+|---|---|
+| `<DATEI>` | zu prüfende CSV-Datei |
+| `-d`, `--delimiter <ZEICHEN>` | Trennzeichen, z.B. `,` `;` `\|` oder `tab`. Ohne Angabe: automatisch |
+| `-e`, `--encoding <KODIERUNG>` | Kodierung der Eingabe, z.B. `utf8`, `latin1`, `windows-1252`, `utf16`. Ohne Angabe: automatisch |
+| `-o`, `--out <DATEI>` | bereinigte Datei ohne fehlerhafte Zeilen schreiben |
+| `--out-encoding <KODIERUNG>` | Kodierung der `--out`-Datei (Standard: wie die Eingabe) |
+| `-r`, `--report <DATEI>` | Bericht in eine Datei statt nach stdout; auf stderr erscheint dann eine Kurzfassung |
+| `-t`, `--text-column <SPALTE>` | Freitext-Spalte (Name oder Nummer ab 1) für die Reparatur nicht maskierter Trennzeichen |
+| `--type-check` | Spaltentypen aus den Daten erkennen und prüfen |
+| `-c`, `--column-type <SPALTE=TYP>` | Spaltentyp vorgeben: `text`, `ganzzahl`, `zahl`, `datum`. Mehrfach oder kommagetrennt |
+| `--no-header` | die erste Zeile ist keine Kopfzeile |
+| `--max-record-lines <N>` | max. Zeilen eines mehrzeiligen Felds, bevor ein offenes `"` als Fehler gilt (Standard 100) |
+| `-h`, `--help` / `-V`, `--version` | Hilfe / Version |
+
+## Exit-Codes
+
+| Code | Bedeutung |
+|---|---|
+| `0` | keine Fehler und keine Warnungen (Hinweise sind erlaubt) |
+| `1` | Fehler oder Warnungen gefunden |
+| `2` | Laufzeitfehler, z.B. Datei nicht lesbar, unbekannte Spalte in `-t`/`-c` |
+
+Damit lässt sich csvlint direkt in Skripten und CI-Pipelines einsetzen:
+
+```sh
+csvlint import.csv -out import_sauber.csv -report pruefung.txt || echo "Bitte pruefung.txt ansehen"
+```
+
+## Was geprüft wird
+
+| Befund | Schwere | in `--out` |
+|---|---|---|
+| Feldanzahl weicht von der Kopfzeile ab | Fehler | nein |
+| `"` im maskierten Feld nicht verdoppelt, z.B. `"er sagte "nein""` | Fehler | nein |
+| Anführungszeichen nicht geschlossen | Fehler | nein |
+| ungültige Zeichen für die Kodierung | Fehler | nein |
+| Zeichen in `--out-encoding` nicht darstellbar | Fehler | nein |
+| zu viele Felder, über `--text-column` repariert | Warnung | ja, repariert |
+| zu viele Felder, Reparatur passt nicht zu den Spaltentypen | Fehler | nein |
+| Wert passt nicht zum Spaltentyp | Warnung | ja |
+| leere Zeile | Hinweis | nein |
+| Zeilenenden nicht LF (CRLF, CR) – einmal pro Datei | Hinweis | ja, mit LF |
+| BOM am Dateianfang – einmal pro Datei | Hinweis | ja, ohne BOM |
+| BOM am Anfang einer späteren Zeile (z.B. aneinandergehängte Dateien) | Hinweis | ja, BOM entfernt |
+
+Ein nicht geschlossenes Anführungszeichen verschluckt nicht den Rest der Datei:
+Gemeldet wird nur die betroffene Zeile, die Prüfung setzt in der nächsten Zeile
+wieder auf.
+
+## Details
+
+### Automatische Erkennung
+
+- **Kodierung:** BOM → UTF-16 ohne BOM → gültiges UTF-8 (ganze Datei) → sonst
+  Windows-1252 (deckt Latin-1 ab). Mit `-e` vorgeben, wenn die Erkennung danebenliegt.
+- **Trennzeichen:** `,` `;` TAB `|` – gewählt wird das Zeichen, das in den ersten
+  Zeilen am gleichmäßigsten vorkommt; Zeichen in Anführungszeichen zählen nicht.
+- **Zeilenenden:** LF, CRLF und CR (klassisches Mac OS) werden erkannt.
+
+### Die `--out`-Datei
+
+- enthält die Kopfzeile und alle gültigen (ggf. reparierten) Zeilen,
+- übernimmt jede Zeile **byte-genau** – Anführungszeichen, Leerzeichen und
+  Kodierung bleiben, wie sie sind,
+- schreibt immer **LF**-Zeilenenden und **keine BOM**,
+- kodiert mit `--out-encoding` um, z.B. von Latin-1 nach UTF-8.
+
+> Hinweis: Excel erkennt UTF-8-Dateien ohne BOM beim Doppelklick nicht und zeigt
+> Umlaute falsch an. Über *Daten → Aus Text/CSV* lässt sich die Datei korrekt als
+> UTF-8 importieren.
+
+### Nicht maskierte Trennzeichen reparieren
+
+Steht das Trennzeichen in einem Freitext ohne Anführungszeichen, hat die Zeile zu
+viele Felder:
+
+```
+id;Beschreibung;Betrag
+2;Schraube; verzinkt; M8;0,10
+```
+
+Mit `-t Beschreibung` werden die überzähligen Felder in dieser Spalte
+zusammengeführt und maskiert; der Rest der Zeile bleibt unverändert:
+
+```
+2;"Schraube; verzinkt; M8";0,10
+```
+
+Das ist eine Heuristik. Hat eine Zeile aus einem anderen Grund zu viele Felder,
+würde sie ebenfalls „repariert“. Mit Typprüfung (`--type-check` oder `-c`) wird
+eine Reparatur nur übernommen, wenn danach alle Spalten zu ihrem Typ passen.
+
+### Spaltentypen
+
+Die Typprüfung ist **opt-in**:
+
+- `--type-check` lernt die Typen aus den Daten (zusätzlicher Lesedurchlauf).
+  Eine Spalte bekommt einen Typ, wenn mindestens 5 Werte passen und höchstens
+  5 % (mindestens aber ein Wert) abweichen.
+- `-c SPALTE=TYP` gibt den Typ fest vor und hat Vorrang vor der Erkennung,
+  z.B. `-c PLZ=text`, wenn Postleitzahlen fälschlich als Zahl erkannt werden.
+
+| Typ | Beispiele |
+|---|---|
+| `ganzzahl` | `42`, `-7`, `007` |
+| `zahl` | `1,50`, `0.25`, `1.234,56`, `1,234,567.8` |
+| `datum` | `31.12.2026`, `1.2.26`, `2026-12-31`, `12/31/2026`, auch mit Uhrzeit |
+| `text` | alles |
+
+Leere Werte passen zu jedem Typ.
+
+## Entwicklung
+
+```sh
+cargo test                              # Unit- und End-to-End-Tests
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+```
+
+GitHub Actions prüft jeden Push auf `main` und jeden Pull Request
+(`.github/workflows/ci.yml`). Ein gepushter Tag `vX.Y.Z` baut die Binaries und
+legt ein GitHub-Release an (`.github/workflows/release.yml`); der Tag muss zur
+Version in `Cargo.toml` passen.
+
+Architektur, Entscheidungen und bekannte Grenzen stehen in [`PLAN.md`](PLAN.md).
