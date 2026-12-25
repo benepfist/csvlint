@@ -1,12 +1,14 @@
 // Vergleicht die Webseite im Browser mit der Kommandozeile:
-//   node crates/csvlint-web/build.mjs && node crates/csvlint-web/tests/browser.mjs
+//   node crates/csvlint-web/build.mjs
+//   node crates/csvlint-web/tests/browser.mjs [chrome|firefox]
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { root, withPage } from "./harness.mjs";
+import { Issues } from "../www/issues.js";
+import { cli, root, withPage } from "./harness.mjs";
 
 const example = join(root, "examples", "beispiel.csv");
 
@@ -60,7 +62,7 @@ const cases = [
   },
 ];
 
-/** Läuft in der Seite: ein Auftrag im Worker, Blobs als Base64. */
+/** Läuft in der Seite: ein Auftrag im Worker, Blobs als Base64, Befunde gepackt. */
 async function runJob(path, action, options, clean) {
   const file = new File([await (await fetch(path)).blob()], "test.csv");
   const worker = new Worker("worker.js", { type: "module" });
@@ -71,17 +73,18 @@ async function runJob(path, action, options, clean) {
   };
   try {
     return await new Promise((resolve, reject) => {
-      const issues = [];
+      const batches = [];
       let progress = 0;
       worker.onerror = (e) => reject(new Error(e.message));
       worker.onmessage = async ({ data }) => {
-        if (data.type === "issues") issues.push(...data.issues);
+        if (data.type === "issues") batches.push({ text: data.text, data: [...data.data] });
         else if (data.type === "progress") progress++;
+        else if (data.type === "ready") return;
         else if (data.type === "failed") resolve({ error: data.message });
         else if (data.result instanceof Blob) resolve({ text: await base64(data.result) });
         else {
           const { out, ...result } = data.result;
-          resolve({ ...result, issues, progress, out: out && (await base64(out)) });
+          resolve({ ...result, batches, progress, out: out && (await base64(out)) });
         }
       };
       worker.postMessage({ id: 1, action, file, options, clean });
@@ -91,8 +94,13 @@ async function runJob(path, action, options, clean) {
   }
 }
 
-execFileSync("cargo", ["build", "--locked", "-p", "csvlint-cli"], { cwd: root, stdio: "inherit" });
-const cli = join(root, "target", "debug", process.platform === "win32" ? "csvlint.exe" : "csvlint");
+/** Entpackt die Befunde wie die Seite. */
+function unpack({ batches }) {
+  const issues = new Issues();
+  for (const { text, data } of batches) issues.add({ text, data: Float64Array.from(data) });
+  return Array.from({ length: issues.length }, (_, i) => issues.get(i));
+}
+
 const dir = mkdtempSync(join(tmpdir(), "csvlint-web-test-"));
 const bytes = (base64) => Buffer.from(base64, "base64");
 const files = new Map(cases.map((c, i) => [`/test/${i}.csv`, c.data]));
@@ -118,8 +126,16 @@ try {
         assert.equal(bytes(report.text).toString(), native.stdout.toString(), name);
         assert.ok(bytes(check.out).equals(readFileSync(out)), `${name}: bereinigte Datei`);
         assert.equal(check.clean, native.status === 0, name);
-        const found = native.stdout.toString().match(/^Zeile \d+ \[/gm) ?? [];
-        assert.equal(check.issues.length, found.length, `${name}: Anzahl Befunde`);
+        // Zeile und Inhalt wie im Bericht; die Meldung ist für Oberflächen umformuliert
+        const labels = ["Fehler", "Warnung", "Hinweis"];
+        const found = native.stdout.toString().match(/^Zeile \d+ \[.*$/gm) ?? [];
+        const issues = unpack(check);
+        assert.equal(issues.length, found.length, `${name}: Anzahl Befunde`);
+        issues.forEach(({ line, severity, message, content }, n) => {
+          assert.ok(found[n].startsWith(`Zeile ${line} [${labels[severity]}]: `), found[n]);
+          assert.ok(found[n].endsWith(content ? ` | ${content}` : ""), found[n]);
+          assert.ok(message && !message.includes("--"), message);
+        });
       }
       console.log(`ok  ${name}`);
     }
@@ -129,22 +145,13 @@ try {
     assert.deepEqual(info.columns, ["id", "Beschreibung", "Betrag", "Datum"]);
     const typed = await page.run(runJob, "/test/1.csv", "check", cases[1].options, false);
     assert.equal(typed.out, null);
-    const date = typed.issues.find((issue) => issue.message.startsWith("'gestern'"));
+    const date = unpack(typed).find((issue) => issue.message.startsWith("'gestern'"));
     assert.deepEqual(date.marks.map(([a, b]) => date.content.slice(a, b)), ["gestern"]);
     console.log("ok  Vorschau und Markierungen");
 
     const invalid = await page.run(runJob, "/test/0.csv", "check", { fixes: "all" });
     assert.match(invalid.error, /'fixes'/);
     console.log("ok  ungültige Einstellungen");
-
-    // Bedienung: Datei auswählen, Bericht erscheint
-    const { root: doc } = await page.send("DOM.getDocument");
-    const { nodeId } = await page.send("DOM.querySelector", { nodeId: doc.nodeId, selector: "#file" });
-    await page.send("DOM.setFileInputFiles", { nodeId, files: [example] });
-    await page.until(() => /^(fertig|Fehler)/.test(document.querySelector("#status").textContent));
-    const shown = await page.run(() => document.querySelector("#report").textContent);
-    assert.equal(shown, spawnSync(cli, [example]).stdout.toString());
-    console.log("ok  Seite zeigt den Bericht der Kommandozeile");
 
     assert.deepEqual(page.problems, [], "Fehler in der Browserkonsole");
   });

@@ -74,6 +74,7 @@ crates/
     www/                   Webseite und Web Worker
     build.mjs              baut die Webseite nach target/web
     tests/browser.mjs      vergleicht den Browser mit der Kommandozeile
+    tests/ui.mjs           bedient die Webseite (Chrome/Edge, Firefox)
 ```
 
 ### Schnittstelle für Anwendungen (`csvlint-core`)

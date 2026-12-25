@@ -6,11 +6,16 @@ use crate::fix::Fix;
 /// Bedienelemente anders.
 pub fn gui_wording(text: &str) -> String {
     let mut text = text.to_string();
-    for fix in Fix::ALL {
-        text = text.replace(
-            &format!("(Korrektur: --fix {fix})"),
-            &format!("(Korrektur: „{}“)", fix_label(fix)),
-        );
+    if !text.contains("--") {
+        return text;
+    }
+    if text.contains("(Korrektur: --fix ") {
+        for fix in Fix::ALL {
+            text = text.replace(
+                &format!("(Korrektur: --fix {fix})"),
+                &format!("(Korrektur: „{}“)", fix_label(fix)),
+            );
+        }
     }
     text.replace("siehe --text-column", "Freitext-Spalte festlegen")
         .replace("(--out schreibt LF)", "(bereinigte Datei erhält LF)")
