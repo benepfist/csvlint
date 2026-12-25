@@ -5,6 +5,10 @@
 //! Spaltentypen, prüft alle Datensätze und schreibt optional die bereinigte
 //! Datei. Befunde werden schon während des Laufs an einen Callback übergeben.
 //!
+//! [`run`] und [`inspect`] arbeiten mit Dateipfaden. [`run_source`] und
+//! [`inspect_source`] tun dasselbe für eine beliebige [`Source`], z.B. Daten im
+//! Speicher oder eine Datei im Browser.
+//!
 //! Fortschritt und Abbruch laufen über [`Control`]. Es lässt sich klonen und
 //! zwischen Threads teilen: Die Prüfung läuft z.B. im Hintergrund, die
 //! Oberfläche fragt regelmäßig [`Control::progress`] ab und kann jederzeit
@@ -14,12 +18,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use encoding_rs::{Encoding, UTF_8};
 use encoding_rs_io::DecodeReaderBytesBuilder;
 
@@ -31,23 +35,42 @@ use crate::records::{self, Item, RecordReader, Replacement};
 use crate::types::{self, ColumnTypeSpec};
 use crate::validator::{self, FileBom, Issue, Summary};
 
-/// Standardwert für [`Options::max_record_lines`].
+/// Standardwert für [`CheckOptions::max_record_lines`].
 pub const DEFAULT_MAX_RECORD_LINES: usize = 100;
 
 /// Größe der Stichprobe für die Erkennung von Kodierung und Trennzeichen.
 const SAMPLE_SIZE: u64 = 64 * 1024;
 
-/// Einstellungen eines Prüflaufs. `None` bedeutet jeweils: automatisch erkennen.
+/// Prüflauf für eine Datei: Pfade und Einstellungen.
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Zu prüfende CSV-Datei.
     pub input: PathBuf,
+    /// Bereinigte Datei ohne fehlerhafte Zeilen schreiben.
+    pub out: Option<PathBuf>,
+    /// Was und wie geprüft wird.
+    pub check: CheckOptions,
+}
+
+impl Options {
+    /// Standardeinstellungen, siehe [`CheckOptions::default`].
+    pub fn new(input: impl Into<PathBuf>) -> Self {
+        Self {
+            input: input.into(),
+            out: None,
+            check: CheckOptions::default(),
+        }
+    }
+}
+
+/// Einstellungen eines Prüflaufs, unabhängig von Ein- und Ausgabe. `None`
+/// bedeutet jeweils: automatisch erkennen.
+#[derive(Debug, Clone)]
+pub struct CheckOptions {
     /// Trennzeichen; `None` = automatisch erkennen.
     pub delimiter: Option<u8>,
     /// Kodierung der Eingabe; `None` = automatisch erkennen.
     pub encoding: Option<&'static Encoding>,
-    /// Bereinigte Datei ohne fehlerhafte Zeilen schreiben.
-    pub out: Option<PathBuf>,
     /// Kodierung der bereinigten Datei; `None` = wie die Eingabe.
     pub out_encoding: Option<&'static Encoding>,
     /// Freitext-Spalte (Name oder Nummer ab 1) für die Reparatur nicht
@@ -67,14 +90,12 @@ pub struct Options {
     pub manual_edits: Vec<ManualEdit>,
 }
 
-impl Options {
+impl Default for CheckOptions {
     /// Standardeinstellungen: alles automatisch, mit Kopfzeile, ohne Typprüfung.
-    pub fn new(input: impl Into<PathBuf>) -> Self {
+    fn default() -> Self {
         Self {
-            input: input.into(),
             delimiter: None,
             encoding: None,
-            out: None,
             out_encoding: None,
             text_column: None,
             has_header: true,
@@ -84,6 +105,33 @@ impl Options {
             max_record_lines: DEFAULT_MAX_RECORD_LINES,
             manual_edits: Vec::new(),
         }
+    }
+}
+
+/// Eingabe eines Prüflaufs. Wird je Durchlauf neu geöffnet (Erkennung,
+/// Spaltentypen, Prüfung) und muss jedes Mal dieselben Daten ab Anfang liefern.
+pub trait Source {
+    fn open(&self) -> Result<Box<dyn ReadSeek + '_>>;
+}
+
+/// Lesbarer Datenstrom mit wahlfreiem Zugriff.
+pub trait ReadSeek: Read + Seek {}
+
+impl<T: Read + Seek> ReadSeek for T {}
+
+/// Datei im Dateisystem.
+impl Source for Path {
+    fn open(&self) -> Result<Box<dyn ReadSeek + '_>> {
+        let file = File::open(self)
+            .with_context(|| format!("Datei '{}' kann nicht geöffnet werden", self.display()))?;
+        Ok(Box::new(file))
+    }
+}
+
+/// Daten im Speicher.
+impl Source for [u8] {
+    fn open(&self) -> Result<Box<dyn ReadSeek + '_>> {
+        Ok(Box::new(Cursor::new(self)))
     }
 }
 
@@ -248,12 +296,69 @@ pub fn run(
     on_issue: impl FnMut(&Issue) -> Result<()>,
 ) -> Result<Outcome> {
     let mut out_created = false;
-    let result = run_inner(opts, control, on_issue, &mut out_created);
+    let result = if opts
+        .out
+        .as_ref()
+        .is_some_and(|out| same_file(&opts.input, out))
+    {
+        Err(anyhow!(
+            "die bereinigte Datei darf nicht die Eingabedatei sein"
+        ))
+    } else {
+        let created = &mut out_created;
+        let create_out = opts.out.as_ref().map(|path| {
+            move || -> Result<Box<dyn Write>> {
+                let f = File::create(path).with_context(|| {
+                    format!(
+                        "Ausgabedatei '{}' kann nicht erstellt werden",
+                        path.display()
+                    )
+                })?;
+                *created = true;
+                Ok(Box::new(BufWriter::new(f)))
+            }
+        });
+        run_inner(
+            opts.input.as_path(),
+            create_out,
+            &opts.check,
+            control,
+            on_issue,
+        )
+    };
+    if result.is_err()
+        && out_created
+        && let Some(out) = &opts.out
+    {
+        let _ = fs::remove_file(out);
+    }
+    finish(control, result)
+}
+
+/// Wie [`run`], aber für eine beliebige Eingabe; die bereinigten Daten gehen
+/// an `out`.
+///
+/// `out` wird je Datensatz beschrieben und sollte daher puffern. Bei einem
+/// Fehler oder Abbruch können bereits Daten geschrieben sein; sie zu verwerfen
+/// ist Sache des Aufrufers.
+pub fn run_source<S: Source + ?Sized>(
+    source: &S,
+    out: Option<&mut dyn Write>,
+    opts: &CheckOptions,
+    control: &Control,
+    on_issue: impl FnMut(&Issue) -> Result<()>,
+) -> Result<Outcome> {
+    let create_out = out.map(|w| || -> Result<Box<dyn Write + '_>> { Ok(Box::new(w)) });
+    finish(
+        control,
+        run_inner(source, create_out, opts, control, on_issue),
+    )
+}
+
+/// Ende eines Laufs: Fortschritt abschließen, Abbruch als [`Cancelled`] melden.
+fn finish<T>(control: &Control, result: Result<T>) -> Result<T> {
     control.start(Phase::Finished);
     result.map_err(|err| {
-        if out_created && let Some(out) = &opts.out {
-            let _ = fs::remove_file(out);
-        }
         if control.is_cancelled() {
             Cancelled.into()
         } else {
@@ -262,19 +367,16 @@ pub fn run(
     })
 }
 
-fn run_inner(
-    opts: &Options,
+/// `create_out` wird erst nach Erkennung und Typ-Durchlauf aufgerufen, damit
+/// eine vorhandene Ausgabedatei bei frühen Fehlern erhalten bleibt.
+fn run_inner<'w, S: Source + ?Sized>(
+    input_source: &S,
+    create_out: Option<impl FnOnce() -> Result<Box<dyn Write + 'w>>>,
+    opts: &CheckOptions,
     control: &Control,
     mut on_issue: impl FnMut(&Issue) -> Result<()>,
-    out_created: &mut bool,
 ) -> Result<Outcome> {
-    if let Some(out) = &opts.out
-        && same_file(&opts.input, out)
-    {
-        bail!("die bereinigte Datei darf nicht die Eingabedatei sein");
-    }
-
-    let input = Input::detect(opts, control)?;
+    let input = Input::detect(input_source, opts, control)?;
     let Input {
         detected,
         source,
@@ -283,7 +385,7 @@ fn run_inner(
         line_break,
         ..
     } = input;
-    let open_records = || input.records(opts, control);
+    let open_records = || input.records(input_source, opts, control);
 
     // Erster Durchlauf (nur mit type_check): Spaltentypen aus den Daten lernen
     let inferred_types = if opts.type_check {
@@ -294,18 +396,11 @@ fn run_inner(
         Vec::new()
     };
 
-    let mut out = match &opts.out {
-        Some(path) => {
-            let f = File::create(path).with_context(|| {
-                format!(
-                    "Ausgabedatei '{}' kann nicht erstellt werden",
-                    path.display()
-                )
-            })?;
-            *out_created = true;
+    let mut out = match create_out {
+        Some(create) => {
             let target = opts.out_encoding.unwrap_or(source);
             Some(
-                OutWriter::new(BufWriter::new(f), source, working, target)
+                OutWriter::new(create()?, source, working, target)
                     .with_cr_line_breaks(line_break == b'\r'),
             )
         }
@@ -367,9 +462,18 @@ pub struct FileInfo {
 /// Ohne vorgegebene Kodierung wird für die UTF-8-Prüfung die ganze Datei
 /// gelesen; das kann über `control` beobachtet und abgebrochen werden.
 pub fn inspect(opts: &Options, control: &Control) -> Result<FileInfo> {
+    inspect_source(opts.input.as_path(), &opts.check, control)
+}
+
+/// Wie [`inspect`], aber für eine beliebige Eingabe.
+pub fn inspect_source<S: Source + ?Sized>(
+    source: &S,
+    opts: &CheckOptions,
+    control: &Control,
+) -> Result<FileInfo> {
     let result = (|| {
-        let input = Input::detect(opts, control)?;
-        let mut records = input.records(opts, control)?;
+        let input = Input::detect(source, opts, control)?;
+        let mut records = input.records(source, opts, control)?;
         let mut columns = Vec::new();
         while let Some(item) = records.next_item()? {
             match item {
@@ -402,14 +506,7 @@ pub fn inspect(opts: &Options, control: &Control) -> Result<FileInfo> {
             columns,
         })
     })();
-    control.start(Phase::Finished);
-    result.map_err(|err| {
-        if control.is_cancelled() {
-            Cancelled.into()
-        } else {
-            err
-        }
-    })
+    finish(control, result)
 }
 
 /// Erkannte bzw. vorgegebene Eigenschaften der Eingabedatei.
@@ -425,12 +522,15 @@ struct Input {
 }
 
 impl Input {
-    fn detect(opts: &Options, control: &Control) -> Result<Self> {
-        let mut file = open_file(&opts.input)?;
-        control
-            .0
-            .total_bytes
-            .store(file.metadata()?.len(), Ordering::Relaxed);
+    fn detect<S: Source + ?Sized>(
+        input: &S,
+        opts: &CheckOptions,
+        control: &Control,
+    ) -> Result<Self> {
+        let mut file = input.open()?;
+        let size = file.seek(SeekFrom::End(0))?;
+        file.rewind()?;
+        control.0.total_bytes.store(size, Ordering::Relaxed);
         let mut sample = Vec::new();
         (&mut file).take(SAMPLE_SIZE).read_to_end(&mut sample)?;
         file.rewind()?;
@@ -467,14 +567,15 @@ impl Input {
         })
     }
 
-    /// Öffnet die Datei für einen Durchlauf über alle Datensätze.
-    fn records<'a>(
+    /// Öffnet die Eingabe für einen Durchlauf über alle Datensätze.
+    fn records<'a, S: Source + ?Sized>(
         &self,
-        opts: &Options,
+        input: &'a S,
+        opts: &CheckOptions,
         control: &'a Control,
     ) -> Result<RecordReader<Box<dyn BufRead + 'a>>> {
         let replacements = self.replacements(&opts.manual_edits)?;
-        let reader = open_input(&opts.input, self.detected, control)?;
+        let reader = open_input(input, self.detected, control)?;
         Ok(
             RecordReader::new(reader, self.delimiter, opts.max_record_lines)
                 .with_line_break(self.line_break)
@@ -531,18 +632,13 @@ fn working_encoding(source: &'static Encoding) -> &'static Encoding {
     }
 }
 
-fn open_file(path: &Path) -> Result<File> {
-    File::open(path)
-        .with_context(|| format!("Datei '{}' kann nicht geöffnet werden", path.display()))
-}
-
-/// Öffnet die Eingabedatei hinter der BOM, ggf. mit Umkodierung nach UTF-8.
-fn open_input<'a>(
-    path: &Path,
+/// Öffnet die Eingabe hinter der BOM, ggf. mit Umkodierung nach UTF-8.
+fn open_input<'a, S: Source + ?Sized>(
+    input: &'a S,
     detected: Detected,
     control: &'a Control,
 ) -> Result<Box<dyn BufRead + 'a>> {
-    let mut file = open_file(path)?;
+    let mut file = input.open()?;
     file.seek(SeekFrom::Start(detected.bom_len as u64))?;
     let file = Counting::new(file, control);
     let source = detected.encoding;
@@ -658,7 +754,7 @@ mod tests {
         }
         fs::write(&input, data).unwrap();
         let mut opts = Options::new(&input);
-        opts.delimiter = Some(b',');
+        opts.check.delimiter = Some(b',');
         opts.out = Some(out.clone());
 
         let control = Control::new();
@@ -716,7 +812,7 @@ mod tests {
         );
 
         let mut opts = Options::new(&input);
-        opts.has_header = false;
+        opts.check.has_header = false;
         let info = inspect(&opts, &Control::new()).unwrap();
         assert_eq!(
             info.columns,
@@ -744,7 +840,7 @@ mod tests {
         fs::write(&input, data).unwrap();
         let mut opts = Options::new(&input);
         opts.out = Some(dir.join("out.csv"));
-        opts.manual_edits = edits;
+        opts.check.manual_edits = edits;
         let mut issues = Vec::new();
         run(&opts, &Control::new(), |i| {
             issues.push((i.line, format!("{:?}", i.kind), i.content.clone()));
@@ -834,8 +930,78 @@ mod tests {
         let input = dir.join("in.csv");
         fs::write(&input, "a;;c\n1;2;3\n").unwrap();
         let mut opts = Options::new(&input);
-        opts.manual_edits = vec![ManualEdit::new(1, "a;;c", "a;b;c")];
+        opts.check.manual_edits = vec![ManualEdit::new(1, "a;;c", "a;b;c")];
         let info = inspect(&opts, &Control::new()).unwrap();
         assert_eq!(info.columns, ["a", "b", "c"]);
+    }
+
+    /// Eine Datei und dieselben Daten im Speicher liefern dasselbe: Vorschau,
+    /// Befunde, Ergebnis und bereinigte Bytes.
+    #[test]
+    fn memory_source_matches_file() {
+        let utf16: Vec<u8> = "\u{feff}a;b\r\nä;2\r\n3;4;5\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let cases: [(&str, &[u8]); 7] = [
+            (
+                "beispiel",
+                include_bytes!("../../../examples/beispiel.csv").as_slice(),
+            ),
+            ("utf8-bom", "\u{feff}a;b\nä;2\n3;4;5\n".as_bytes()),
+            ("ansi", b"a;b\r\nM\xfcller;2\r\n;;\r\n"),
+            ("utf16", &utf16),
+            ("cr", b"a,b\r1,2\r3\r"),
+            ("offen", b"a;b\n1;\"x\n2;3"),
+            ("leer", b""),
+        ];
+        for (name, data) in cases {
+            for all in [false, true] {
+                let dir = tmp(&format!("memory-{name}-{all}"));
+                let mut opts = Options::new(dir.join("in.csv"));
+                opts.out = Some(dir.join("out.csv"));
+                if all {
+                    opts.check.type_check = true;
+                    opts.check.fixes = Fixes::ALL;
+                    opts.check.out_encoding = Some(UTF_8);
+                }
+                fs::write(&opts.input, data).unwrap();
+
+                let control = Control::new();
+                assert_eq!(
+                    inspect(&opts, &control).unwrap(),
+                    inspect_source(data, &opts.check, &control).unwrap(),
+                    "{name}"
+                );
+
+                let mut from_file = Vec::new();
+                let file = run(&opts, &control, |i| {
+                    from_file.push(i.clone());
+                    Ok(())
+                })
+                .unwrap();
+                let mut from_memory = Vec::new();
+                let mut out = Vec::new();
+                let memory = run_source(data, Some(&mut out), &opts.check, &control, |i| {
+                    from_memory.push(i.clone());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(file, memory, "{name}");
+                assert_eq!(from_file, from_memory, "{name}");
+                assert_eq!(fs::read(dir.join("out.csv")).unwrap(), out, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_stops_run_on_memory_source() {
+        let control = Control::new();
+        control.cancel();
+        let data: &[u8] = b"a;b\n1;2\n";
+        let opts = CheckOptions::default();
+        let err = run_source(data, None, &opts, &control, |_| Ok(())).unwrap_err();
+        assert!(err.is::<Cancelled>(), "{err:#}");
+        assert_eq!(control.progress().phase, Phase::Finished);
     }
 }
