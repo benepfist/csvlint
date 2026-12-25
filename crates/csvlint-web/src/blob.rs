@@ -165,5 +165,7 @@ fn io_error(err: JsValue) -> io::Error {
         .ok()
         .and_then(|m| m.as_string())
         .unwrap_or_else(|| format!("{err:?}"));
-    io::Error::other(format!("Zugriff auf die Datei fehlgeschlagen: {text}"))
+    io::Error::other(format!(
+        "Zugriff auf die Datei fehlgeschlagen; wurde sie inzwischen geändert, bitte neu öffnen ({text})"
+    ))
 }

@@ -4,16 +4,106 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+    <meta name="description" content="CSV-Dateien im Browser prüfen und bereinigen. Die Datei bleibt auf diesem Gerät.">
     <title>csvlint</title>
     <link rel="icon" href="csvlint.svg" type="image/svg+xml">
     <link rel="stylesheet" href="style.css">
     <script type="module" src="app.js"></script>
   </head>
   <body>
-    <h1>csvlint</h1>
-    <p>Die Datei wird im Browser geprüft und verlässt dieses Gerät nicht.</p>
-    <label>CSV-Datei: <input id="file" type="file" accept=".csv,.tsv,.txt,text/csv"></label>
-    <p id="status" role="status"></p>
-    <pre id="report"></pre>
+    <header>
+      <button type="button" class="primary" data-open>Datei öffnen…</button>
+      <input id="file" type="file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain" aria-label="CSV-Datei" hidden>
+      <h1 id="file-name">csvlint</h1>
+      <button type="button" id="recheck" disabled>Erneut prüfen</button>
+      <button type="button" id="save-clean" disabled>Bereinigte Datei speichern</button>
+      <button type="button" id="save-report" disabled>Bericht speichern</button>
+    </header>
+
+    <form id="settings" aria-label="Einstellungen">
+      <fieldset class="segments">
+        <legend>Trennzeichen</legend>
+        <label><input type="radio" name="delimiter" value="" checked><span>Auto</span></label>
+        <label><input type="radio" name="delimiter" value="," aria-label="Komma"><span>,</span></label>
+        <label><input type="radio" name="delimiter" value=";" aria-label="Semikolon"><span>;</span></label>
+        <label><input type="radio" name="delimiter" value="tab"><span>Tab</span></label>
+        <label><input type="radio" name="delimiter" value="|" aria-label="Senkrechter Strich"><span>|</span></label>
+        <label><input type="radio" name="delimiter" value="~" aria-label="Tilde"><span>~</span></label>
+      </fieldset>
+      <fieldset class="segments">
+        <legend>Kodierung der Datei</legend>
+        <label><input type="radio" name="encoding" value="" checked><span>Auto</span></label>
+        <label><input type="radio" name="encoding" value="utf-8"><span>UTF-8</span></label>
+        <label><input type="radio" name="encoding" value="windows-1252"><span>ANSI</span></label>
+        <label><input type="radio" name="encoding" value="utf-16le"><span>UTF-16 LE</span></label>
+        <label><input type="radio" name="encoding" value="utf-16be"><span>UTF-16 BE</span></label>
+      </fieldset>
+      <fieldset>
+        <legend>Prüfung</legend>
+        <label class="check"><input type="checkbox" name="hasHeader" checked>Erste Zeile ist Kopfzeile</label>
+        <label class="check"><input type="checkbox" name="typeCheck">Spaltentypen erkennen und prüfen</label>
+      </fieldset>
+      <fieldset>
+        <legend>Spalten</legend>
+        <p class="hint" id="columns-hint">Nach dem Öffnen einer Datei stehen hier ihre Spalten.</p>
+        <div id="columns"></div>
+      </fieldset>
+      <fieldset id="fixes">
+        <legend>Automatische Korrekturen</legend>
+      </fieldset>
+      <fieldset class="segments">
+        <legend>Kodierung der bereinigten Datei</legend>
+        <label><input type="radio" name="outEncoding" value="" checked><span>wie Eingabe</span></label>
+        <label><input type="radio" name="outEncoding" value="utf-8"><span>UTF-8</span></label>
+        <label><input type="radio" name="outEncoding" value="windows-1252"><span>ANSI</span></label>
+      </fieldset>
+      <fieldset class="segments">
+        <legend>Darstellung</legend>
+        <label><input type="radio" name="theme" value="" checked><span>System</span></label>
+        <label><input type="radio" name="theme" value="light"><span>Hell</span></label>
+        <label><input type="radio" name="theme" value="dark"><span>Dunkel</span></label>
+      </fieldset>
+    </form>
+
+    <main>
+      <section id="welcome">
+        <p class="drop">CSV-Datei hierher ziehen</p>
+        <p>oder</p>
+        <button type="button" class="primary" data-open>Datei öffnen…</button>
+        <p>Kodierung, Trennzeichen und Zeilenenden werden automatisch erkannt.</p>
+        <p class="private">Die Datei wird im Browser geprüft und bleibt auf diesem Gerät.</p>
+      </section>
+
+      <div id="results" hidden>
+        <section id="summary" aria-label="Ergebnis">
+          <p><strong id="verdict"></strong> <span id="details"></span></p>
+          <dl id="stats"></dl>
+        </section>
+        <div id="filters" role="group" aria-label="Befunde ein- und ausblenden"></div>
+        <section id="issues" aria-label="Befunde">
+          <div class="head" aria-hidden="true">
+            <span class="line">Zeile</span><span class="severity">Schwere</span><span class="message">Meldung</span><span class="content">Inhalt</span>
+          </div>
+          <div id="list" role="listbox" tabindex="0" aria-label="Befunde"></div>
+          <p id="empty" hidden></p>
+        </section>
+        <section id="detail" aria-label="Details zum Befund" hidden>
+          <h2 id="detail-title"></h2>
+          <button type="button" id="detail-close">Schließen</button>
+          <p id="detail-message"></p>
+          <pre id="detail-content" tabindex="0" aria-label="Zeileninhalt"></pre>
+        </section>
+      </div>
+    </main>
+
+    <footer>
+      <span id="message" role="status">Bereit</span>
+      <span id="progress" hidden>
+        <span id="phase"></span>
+        <progress id="bar" max="1" value="0" aria-labelledby="phase"></progress>
+        <button type="button" id="cancel">Abbrechen</button>
+      </span>
+    </footer>
+    <noscript>csvlint braucht JavaScript und WebAssembly.</noscript>
   </body>
 </html>

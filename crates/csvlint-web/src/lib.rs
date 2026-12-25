@@ -6,7 +6,7 @@
 //!
 //! Während des Laufs erhält `on_event` Objekte der Form
 //! - `{type: "progress", phase, bytes, total}`
-//! - `{type: "issues", issues: [{line, severity, message, content, marks}]}`
+//! - `{type: "issues", text, data}`, gepackt; `www/issues.js` liest sie
 
 mod blob;
 mod events;
@@ -15,7 +15,8 @@ mod options;
 use std::io::Write;
 
 use csvlint_core::report::{Reporter, describe_eol, display_delimiter};
-use csvlint_core::{Control, Outcome, inspect_source, run_source};
+use csvlint_core::wording::fix_label;
+use csvlint_core::{Control, Fix, Outcome, inspect_source, run_source};
 use js_sys::{Array, Function, Object, Reflect};
 use wasm_bindgen::prelude::*;
 use web_sys::Blob;
@@ -26,6 +27,20 @@ use events::Events;
 #[wasm_bindgen(start)]
 fn start() {
     console_error_panic_hook::set_once();
+}
+
+/// Automatische Korrekturen zur Auswahl: `[{name, label}]`.
+#[wasm_bindgen]
+pub fn fixes() -> Array {
+    Fix::ALL
+        .into_iter()
+        .map(|fix| {
+            object(&[
+                ("name", fix.name().into()),
+                ("label", fix_label(fix).into()),
+            ])
+        })
+        .collect()
 }
 
 /// Erkennt Kodierung, Trennzeichen und Spalten:
@@ -47,8 +62,9 @@ pub fn inspect(file: Blob, options: &JsValue, on_event: Function) -> Result<JsVa
     ]))
 }
 
-/// Prüft die Datei; Befunde gehen an `on_event`. Mit `clean` enthält das
-/// Ergebnis unter `out` die bereinigte Datei als Blob.
+/// Prüft die Datei: `{summary, clean, out}`. Befunde gehen an `on_event`. Mit
+/// `clean` ist `out` die bereinigte Datei als Blob; erst dann werden auch Zeichen
+/// gemeldet, die sich in der Ausgabekodierung nicht darstellen lassen.
 #[wasm_bindgen]
 pub fn check(
     file: Blob,

@@ -1,6 +1,6 @@
 # csvlint im Browser (WebAssembly) – Plan
 
-Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: Phasen 1 und 2 umgesetzt
+Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: Phasen 1 bis 3 umgesetzt, Safari noch ungetestet
 
 ## Ziel
 
@@ -21,6 +21,8 @@ Veröffentlichung als npm-Paket.
 - `run` blockiert. Im Browser muss es deshalb in einem Web Worker laufen.
 
 ## Zentrale Entscheidung: Oberfläche
+
+**Entschieden am 25.12.2026: A (HTML).**
 
 gpui 0.3 hat ein Web-Backend (`gpui_platform_web`). Die vorhandene Oberfläche
 wäre also grundsätzlich portierbar. Geprüft im Quelltext, nicht ausprobiert:
@@ -55,7 +57,8 @@ crates/csvlint-web/
   Cargo.toml        cdylib + rlib; wasm-bindgen, js-sys, web-sys
   src/lib.rs        Bindings: inspect, check, report
   src/blob.rs       Eingabe aus File/Blob, Ausgabe in Blob
-  www/              index.html, style.css, app.js, worker.js
+  www/              index.html, style.css, app.js (Ablauf und Anzeige),
+                    issues.js (Befunde, Liste), jobs.js und worker.js (Aufträge)
 ```
 
 - **Lesen:** `FileReaderSync` liest im Worker Blöcke aus `File.slice()`. Das passt
@@ -99,11 +102,12 @@ neuer Test für Datei und Speicher dieselben Befunde und Ausgabebytes nachweist.
 
 **Fertig, wenn** `examples/beispiel.csv` im Browser denselben Bericht liefert wie die CLI.
 
-Bauen und testen (Node.js, Browsertest mit Chrome oder Edge):
+Bauen und testen (Node.js; Tests mit Chrome/Edge, mit dem Argument `firefox` in Firefox):
 
 ```
 node crates/csvlint-web/build.mjs            # → target/web
 node crates/csvlint-web/tests/browser.mjs    # Vergleich mit der CLI
+node crates/csvlint-web/tests/ui.mjs         # Bedienung der Seite
 ```
 
 Der Browsertest deckt den Vergleichstest aus Phase 5 bereits ab; dort fehlt noch
@@ -114,28 +118,34 @@ CLI-Release-Build 0.5.0, der zusätzlich in Dateien schreibt):
 
 | Fall | Browser | CLI |
 |---|---|---|
-| 100 MB, 1 % Fehler, mit bereinigter Datei | 3,8 s | 3,2 s |
-| … mit Typprüfung und allen Korrekturen | 9,7 s | 7,8 s |
-| 20 MB, jede Zeile fehlerhaft (625.000 Befunde) | 13–16 s | 2,4 s |
+| 100 MB, 1 % Fehler, mit bereinigter Datei | 3,9 s | 3,2 s |
+| … mit Typprüfung und allen Korrekturen | 8,5 s | 7,8 s |
+| 20 MB, jede Zeile fehlerhaft (625.000 Befunde) | 4,4 s | 2,4 s |
 
-WASM 478 KB (gzip 246 KB). WASM-Speicher unter 7 MB, unabhängig von der
-Dateigröße; bei 625.000 Befunden belegt die Seite rund 190 MB. Teuer ist die
-Übergabe der einzelnen Befunde an JavaScript. `opt-level = "s"` spart gepackt nur
+WASM 480 KB (gzip 247 KB). WASM-Speicher unter 7 MB, unabhängig von der
+Dateigröße; bei 625.000 Befunden belegt die Seite rund 120 MB. Die Werte gelten
+für den Stand nach Phase 3: Befunde gehen seitdem gepackt an JavaScript, vorher
+dauerte der letzte Fall 13–16 s. `opt-level = "s"` spart gepackt nur
 12 KB, daher bleibt es bei Stufe 3.
 
-### 3. Oberfläche, erste nutzbare Version
+### 3. Oberfläche, erste nutzbare Version ✅ (Safari offen)
 
-- [ ] Datei wählen und Drag & Drop, Hinweis „Datei bleibt auf diesem Gerät“
-- [ ] Trennzeichen, Kodierung, Kopfzeile, Typprüfung, alle acht Korrekturen
-- [ ] Spalten: Freitext und Typ
-- [ ] Übergabe vieler Befunde beschleunigen oder Anzahl in der Anzeige begrenzen
-- [ ] Befundliste mit Filter und Markierungen; nur sichtbare Zeilen im DOM
-- [ ] Details als Rohzeile, Zusammenfassung, Fortschritt, Abbrechen
-- [ ] Download von bereinigter Datei (mit Ausgabekodierung) und Bericht
-- [ ] Hell, Dunkel, System; Bedienung per Tastatur
-- [ ] Dateiinhalte nur als Text einsetzen, nie als HTML; strikte Content Security Policy
+- [x] Datei wählen und Drag & Drop, Hinweis „Datei bleibt auf diesem Gerät“
+- [x] Trennzeichen, Kodierung, Kopfzeile, Typprüfung, alle acht Korrekturen
+- [x] Spalten: Freitext und Typ
+- [x] Übergabe vieler Befunde beschleunigen
+- [x] Befundliste mit Filter und Markierungen; nur sichtbare Zeilen im DOM
+- [x] Details als Rohzeile, Zusammenfassung, Fortschritt, Abbrechen
+- [x] Download von bereinigter Datei (mit Ausgabekodierung) und Bericht
+- [x] Hell, Dunkel, System; Bedienung per Tastatur
+- [x] Dateiinhalte nur als Text einsetzen, nie als HTML; strikte Content Security Policy
 
 **Fertig, wenn** Prüfen und Bereinigen in aktuellem Chrome, Firefox und Safari funktionieren.
+Automatisch getestet in Edge und Firefox; Safari braucht einen Test auf einem Mac
+oder iPhone. Nötig ist Safari ab 17.5 (CSS `light-dark()`).
+
+Verhalten wie in der Desktop-GUI: Zeichen, die in der Ausgabekodierung fehlen,
+meldet erst das Speichern der bereinigten Datei; die Anzeige wird dann aktualisiert.
 
 ### 4. Gleichstand mit der Desktop-GUI
 
@@ -156,14 +166,14 @@ Kann nach einer ersten Veröffentlichung folgen.
 
 | Risiko | Umgang |
 |---|---|
-| Große Dateien: bereinigte Ausgabe und Befunde liegen im Speicher | Speicher bei 100 MB unkritisch (gemessen); sehr viele Befunde in Phase 3 behandeln |
+| Große Dateien: bereinigte Ausgabe und Befunde liegen im Speicher | Speicher bei 100 MB unkritisch (gemessen); auch 625.000 Befunde sind bedienbar |
 | Phase 1 ändert die Schnittstelle, die CLI und GUI nutzen | zuerst und als eigener Commit, bestehende Tests als Absicherung |
 | Zwei Oberflächen laufen auseinander | Texte und Logik im Core, Vergleichstests |
 | Versionen von `wasm-bindgen` und CLI-Werkzeug weichen ab | Version in CI aus `Cargo.lock` lesen |
 
 ## Offene Entscheidungen
 
-1. **Oberfläche:** A (HTML, empfohlen) oder B (gpui)?
+1. ~~Oberfläche~~: A (HTML)
 2. **Umfang der ersten Version:** Phase 3 genügt (empfohlen) oder erst mit
    manueller Korrektur aus Phase 4?
 3. **Bereitstellung:** GitHub Pages (empfohlen) oder eigener Webserver?

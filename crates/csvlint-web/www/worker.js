@@ -1,11 +1,17 @@
-// Führt Prüfläufe im Hintergrund aus. Je Auftrag eine Nachricht
+// Führt Aufträge im Hintergrund aus. Nach dem Laden kommt {type: "ready", fixes}
+// oder {type: "unavailable", message}. Je Auftrag eine Nachricht
 // {id, action: "inspect" | "check" | "report", file, options, clean};
-// Antworten tragen dieselbe id: Ereignisse, dann {type: "done"} oder {type: "failed"}.
-import init, { check, inspect, report } from "./pkg/csvlint_web.js";
+// Antworten tragen dieselbe id: Ereignisse, dann {type: "done", result} oder
+// {type: "failed", message}.
+import init, { check, fixes, inspect, report } from "./pkg/csvlint_web.js";
+
+const text = (error) => error?.message ?? String(error);
 
 const ready = init();
-// Ein Ladefehler wird beim ersten Auftrag gemeldet
-ready.catch(() => {});
+ready.then(
+  () => self.postMessage({ type: "ready", fixes: fixes() }),
+  (error) => self.postMessage({ type: "unavailable", message: text(error) }),
+);
 
 self.onmessage = async ({ data: { id, action, file, options, clean } }) => {
   const send = (message) => self.postMessage({ id, ...message });
@@ -18,6 +24,6 @@ self.onmessage = async ({ data: { id, action, file, options, clean } }) => {
     }[action];
     send({ type: "done", result: run() });
   } catch (error) {
-    send({ type: "failed", message: error?.message ?? String(error) });
+    send({ type: "failed", message: text(error) });
   }
 };
