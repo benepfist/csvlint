@@ -147,8 +147,9 @@ csvlint-gui daten.csv        # Datei direkt öffnen und prüfen
 läuft als WebAssembly im Browser: **Die CSV-Datei verlässt das Gerät nicht.**
 Bericht und bereinigte Datei sind dieselben wie bei der Kommandozeile.
 
-- Bedienung und Einstellungen wie in der Desktop-Oberfläche; noch nicht
-  enthalten sind die Tabellenansicht und die manuelle Korrektur einzelner Zeilen.
+- Bedienung und Einstellungen wie in der Desktop-Oberfläche, einschließlich
+  Tabellenansicht und manueller Korrektur einzelner Zeilen. Korrekturen gelten,
+  bis eine andere Datei geöffnet oder die Seite neu geladen wird.
 - Browser: aktuelle Versionen von Chrome, Edge und Firefox (ab 123 bzw. 120).
   Safari (ab 17.5) sollte funktionieren, ist aber noch nicht getestet.
 - Zeichen, die in der Kodierung der bereinigten Datei fehlen, werden erst beim

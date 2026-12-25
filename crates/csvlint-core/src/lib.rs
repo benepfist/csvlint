@@ -30,6 +30,7 @@ pub mod encoding;
 pub mod fix;
 pub mod output;
 pub mod parse;
+pub mod preview;
 pub mod records;
 pub mod report;
 pub mod types;

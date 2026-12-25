@@ -1,6 +1,6 @@
 # csvlint im Browser (WebAssembly) – Plan
 
-Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: Phasen 1, 2, 3 und 5 umgesetzt, ohne GitHub Pages; Safari noch ungetestet
+Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: alle Phasen umgesetzt, ohne GitHub Pages; Safari noch ungetestet
 
 ## Ziel
 
@@ -144,12 +144,16 @@ oder iPhone. Nötig ist Safari ab 17.5 (CSS `light-dark()`).
 Verhalten wie in der Desktop-GUI: Zeichen, die in der Ausgabekodierung fehlen,
 meldet erst das Speichern der bereinigten Datei; die Anzeige wird dann aktualisiert.
 
-### 4. Gleichstand mit der Desktop-GUI
+### 4. Gleichstand mit der Desktop-GUI ✅
 
-- [ ] Detailansicht als Tabelle
-- [ ] manuelle Korrektur mit Live-Prüfung, Liste der Korrekturen, Verwerfen
+- [x] Detailansicht als Tabelle
+- [x] manuelle Korrektur mit Live-Prüfung, Liste der Korrekturen, Verwerfen
 
-Kann nach einer ersten Veröffentlichung folgen.
+Die Hinweise zur Eingabe kommen für beide Oberflächen aus `csvlint_core::preview`.
+Für Tabelle und Editor ist das WASM-Modul zusätzlich in der Seite geladen, damit
+die Vorschau auch während einer laufenden Prüfung sofort reagiert. Anders als in
+der Desktop-GUI stellt „Ausgangstext“ auch bei einer erneut bearbeiteten Zeile den
+Inhalt der Datei wieder her; er zählt dann nicht mehr als Korrektur.
 
 ### 5. Tests, CI und Veröffentlichung ✅ (ohne GitHub Pages)
 
@@ -171,7 +175,6 @@ Kann nach einer ersten Veröffentlichung folgen.
 ## Offene Entscheidungen
 
 1. ~~Oberfläche~~: A (HTML)
-2. **Umfang der ersten Version:** Phase 3 genügt (empfohlen) oder erst mit
-   manueller Korrektur aus Phase 4?
+2. ~~Umfang der ersten Version~~: mit manueller Korrektur aus Phase 4
 3. **Bereitstellung:** vorerst keine öffentliche Seite; das Web-Paket im Release
    lässt sich auf einem eigenen Webserver einsetzen.

@@ -5,6 +5,7 @@
 // Einstellung bricht den laufenden Auftrag ab und prüft neu.
 import { IssueList, Issues, SEVERITIES, contentNodes } from "./issues.js";
 import { Cancelled, Jobs } from "./jobs.js";
+import init, { fields, preview_edit as previewEdit } from "./pkg/csvlint_web.js";
 
 const $ = (selector) => document.querySelector(selector);
 const form = $("#settings");
@@ -30,13 +31,27 @@ const state = {
   textColumn: null,
   /** Vorgegebener Typ je Spalte, "" = keiner. */
   types: [],
+  /** Manuelle Korrekturen {line, original, text}, nach Zeile sortiert. */
+  edits: [],
+  /** Ausgewählter Befund. */
+  issue: null,
+  /** Details als Tabelle statt als Zeile. */
+  table: false,
+  /** Das WASM-Modul ist auch in der Seite geladen (für Tabelle und Editor). */
+  loaded: false,
   busy: false,
   /** Nummer des letzten Ablaufs; ältere Abläufe enden ohne Wirkung. */
   run: 0,
 };
 
-const jobs = new Jobs(renderFixes);
-const list = new IssueList($("#list"), renderDetail);
+const jobs = new Jobs((fixes) => {
+  renderFixes(fixes);
+  loadModule();
+});
+const list = new IssueList($("#list"), (issue) => {
+  state.issue = issue;
+  renderDetail();
+});
 
 // ------------------------------------------------------------------- Abläufe
 
@@ -45,6 +60,8 @@ function open(file) {
   state.info = null;
   state.textColumn = null;
   state.types = [];
+  state.edits = [];
+  editor.close();
   $("#file-name").textContent = file.name;
   document.title = `${file.name} – csvlint`;
   $("#welcome").hidden = true;
@@ -64,6 +81,7 @@ function options() {
     // Spalten über ihre Nummer, damit gleichnamige eindeutig sind
     textColumn: state.textColumn === null ? null : String(state.textColumn + 1),
     columnTypes: state.types.flatMap((type, i) => (type ? [`${i + 1}=${type}`] : [])),
+    manualEdits: state.edits,
   };
 }
 
@@ -192,6 +210,7 @@ function render() {
   $("#save-clean").disabled = $("#save-report").disabled = busy || !outcome;
   renderSummary();
   renderColumns();
+  renderEdits();
   renderFilters();
 }
 
@@ -321,7 +340,8 @@ function renderFilters() {
   empty.textContent = length ? "Alle Befunde sind ausgeblendet." : "Keine Befunde.";
 }
 
-function renderDetail(issue) {
+function renderDetail() {
+  const { issue, info } = state;
   const detail = $("#detail");
   detail.hidden = !issue;
   if (!issue) return;
@@ -329,8 +349,73 @@ function renderDetail(issue) {
   detail.className = key;
   $("#detail-title").textContent = `Zeile ${issue.line} · ${label}`;
   $("#detail-message").textContent = issue.message;
-  $("#detail-content").hidden = !issue.content;
-  $("#detail-content").replaceChildren(...contentNodes(issue));
+
+  // Tabelle und Korrektur brauchen Trennzeichen und Spalten
+  const editable = Boolean(issue.content && info && state.loaded);
+  const table = editable && state.table;
+  $("#detail-table").hidden = $("#detail-edit").hidden = !editable;
+  $("#detail-table").ariaPressed = String(state.table);
+  $("#detail-edit").textContent = state.edits.some((edit) => edit.line === issue.line)
+    ? "Korrektur bearbeiten…"
+    : "Manuell korrigieren…";
+  $("#detail-content").hidden = !issue.content || table;
+  $("#detail-content").replaceChildren(...(table ? [] : contentNodes(issue)));
+  $("#detail-fields").hidden = !table;
+  $("#detail-fields").replaceChildren(...(table ? fieldRows(issue, info) : []));
+  detail.scrollTop = 0;
+}
+
+/** Felder einer Zeile als Tabellenzeilen; fehlende und überzählige rot. */
+function fieldRows({ content, marks }, { delimiter, columns }) {
+  const ranges = fields(content, delimiter);
+  return Array.from({ length: Math.max(ranges.length, columns.length) }, (_, i) => {
+    const extra = columns.length > 0 && i >= columns.length;
+    const value = element("td");
+    if (i >= ranges.length) {
+      value.append(element("span", { className: "blank", textContent: "(fehlt)" }));
+    } else {
+      const [start, end] = ranges[i];
+      if (start === end) {
+        value.append(element("span", { className: "blank", textContent: "(leer)" }));
+      }
+      const inside = marks
+        .map(([a, b]) => [Math.max(a, start) - start, Math.min(b, end) - start])
+        .filter(([a, b]) => a < b);
+      value.append(...contentNodes({ content: content.slice(start, end), marks: inside }));
+    }
+    const name = columns[i] ?? (extra ? "(überzählig)" : `Spalte ${i + 1}`);
+    return element(
+      "tr",
+      { className: extra || i >= ranges.length ? "wrong" : "" },
+      element("th", { className: "number", textContent: i + 1 }),
+      element("th", { className: "name", scope: "row", textContent: name, title: name }),
+      value,
+    );
+  });
+}
+
+function renderEdits() {
+  $("#edits").hidden = state.edits.length === 0;
+  $("#edit-list").replaceChildren(
+    ...state.edits.map((edit) =>
+      element(
+        "div",
+        {},
+        element("button", {
+          type: "button",
+          textContent: `Zeile ${edit.line}`,
+          title: edit.text || "(entfernt)",
+          onclick: () => openEditor(edit),
+        }),
+        element("button", {
+          type: "button",
+          textContent: "Verwerfen",
+          ariaLabel: `Korrektur in Zeile ${edit.line} verwerfen`,
+          onclick: () => setEdits(state.edits.filter((other) => other !== edit)),
+        }),
+      ),
+    ),
+  );
 }
 
 /** Korrekturen zur Auswahl; Namen und Texte kommen aus dem Core. */
@@ -347,6 +432,92 @@ function renderFixes(fixes) {
       ),
     ),
   );
+}
+
+// ------------------------------------------------------- Manuelle Korrektur
+
+const editor = $("#editor");
+const editorText = $("#editor-text");
+/** Die Korrektur im Editor: {line, original}; der Text steht im Eingabefeld. */
+let editing = null;
+
+function openEditor({ line, original, text }) {
+  if (!state.info || !state.loaded) return;
+  editing = { line, original };
+  $("#editor-title").textContent = `Zeile ${line} manuell korrigieren`;
+  $("#editor-discard").hidden = !state.edits.some((edit) => edit.line === line);
+  editorText.value = text;
+  renderEditor();
+  editor.showModal();
+  editorText.focus();
+}
+
+function renderEditor() {
+  const { info } = state;
+  const text = editorText.value;
+  const { delimiter, columns, encoding } = info;
+  const { notes, valid } = previewEdit({ ...editing, text }, delimiter, columns.length, encoding);
+  $("#editor-notes").replaceChildren(
+    ...notes.map((note) => element("li", { className: note.level, textContent: note.text })),
+  );
+  $("#editor-fields").replaceChildren(...(text ? fieldRows({ content: text, marks: [] }, info) : []));
+  $("#editor-apply").disabled = !valid;
+}
+
+function applyEditor() {
+  const { line, original } = editing;
+  const text = editorText.value;
+  const before = state.edits.find((edit) => edit.line === line);
+  const others = state.edits.filter((edit) => edit !== before);
+  if (text === (before?.text ?? original)) return; // unverändert
+  // zurück auf den Ausgangstext heißt: keine Korrektur mehr
+  setEdits(text === original ? others : [...others, { line, original, text }]);
+}
+
+function setEdits(edits) {
+  state.edits = edits.sort((a, b) => a.line - b.line);
+  editor.close();
+  $("#list").focus();
+  // die Kopfzeile kann sich geändert haben: Spalten neu erkennen
+  check(true);
+}
+
+editorText.addEventListener("input", () => {
+  // eingefügte Zeilenumbrüche in der Schreibweise der Befunde
+  if (/[\r\n]/.test(editorText.value)) {
+    const at = editorText.value.slice(0, editorText.selectionEnd).replace(/\r\n?|\n/g, "⏎").length;
+    editorText.value = editorText.value.replace(/\r\n?|\n/g, "⏎");
+    editorText.setSelectionRange(at, at);
+  }
+  renderEditor();
+});
+editorText.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing) return;
+  event.preventDefault();
+  $("#editor-apply").click();
+});
+editor.querySelector("form").addEventListener("submit", applyEditor);
+$("#editor-reset").addEventListener("click", () => {
+  editorText.value = editing.original;
+  renderEditor();
+  editorText.focus();
+});
+$("#editor-discard").addEventListener("click", () =>
+  setEdits(state.edits.filter((edit) => edit.line !== editing.line)),
+);
+$("#editor-cancel").addEventListener("click", () => editor.close());
+$("#discard-all").addEventListener("click", () => setEdits([]));
+
+/** Lädt das Modul auch in der Seite, nachdem der Worker es geladen hat (Cache). */
+async function loadModule() {
+  if (state.loaded) return;
+  try {
+    await init();
+    state.loaded = true;
+    renderDetail();
+  } catch (error) {
+    showMessage(`Fehler: ${error.message}`, "error");
+  }
 }
 
 // ----------------------------------------------------------------- Bedienung
@@ -372,6 +543,15 @@ $("#recheck").addEventListener("click", () => check(true));
 $("#save-clean").addEventListener("click", () => save("check", "bereinigt.csv", "Bereinigte Datei", useCleaned));
 $("#save-report").addEventListener("click", () => save("report", "bericht.txt", "Bericht", (blob) => blob));
 $("#cancel").addEventListener("click", () => jobs.cancel());
+$("#detail-table").addEventListener("click", () => {
+  state.table = !state.table;
+  renderDetail();
+});
+$("#detail-edit").addEventListener("click", () => {
+  const { line, content } = state.issue;
+  // schon korrigiert: der Befund zeigt den neuen Inhalt, nicht den Ausgangstext
+  openEditor(state.edits.find((edit) => edit.line === line) ?? { line, original: content, text: content });
+});
 $("#detail-close").addEventListener("click", () => {
   list.select(-1);
   $("#list").focus();

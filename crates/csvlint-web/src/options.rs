@@ -2,13 +2,14 @@
 //!
 //! Alle Angaben sind optional, die Schreibweisen sind die der Kommandozeile:
 //! `{delimiter: ";", encoding: "latin1", outEncoding: "utf8", textColumn: "2",
-//! hasHeader: true, typeCheck: false, columnTypes: ["3=zahl"], fixes: ["quotes"]}`
+//! hasHeader: true, typeCheck: false, columnTypes: ["3=zahl"], fixes: ["quotes"],
+//! manualEdits: [{line: 3, original: "1;2;3", text: "1;2"}]}`
 
-use csvlint_core::CheckOptions;
 use csvlint_core::delimiter::parse_delimiter;
 use csvlint_core::encoding::parse_encoding;
 use csvlint_core::fix::{combine, parse_fixes};
 use csvlint_core::types::parse_column_type_spec;
+use csvlint_core::{CheckOptions, ManualEdit};
 use js_sys::{Array, Error, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -25,7 +26,28 @@ pub fn parse(js: &JsValue) -> Result<CheckOptions, JsValue> {
     opts.type_check = boolean(js, "typeCheck")?.unwrap_or(opts.type_check);
     opts.column_types = list(js, "columnTypes", parse_column_type_spec)?;
     opts.fixes = combine(&list(js, "fixes", parse_fixes)?);
+    if let Some(edits) = array(js, "manualEdits")? {
+        opts.manual_edits = edits
+            .iter()
+            .map(|e| manual_edit(&e))
+            .collect::<Result<_, _>>()?;
+    }
     Ok(opts)
+}
+
+/// Manuelle Korrektur `{line, original, text}`; `original` ist der Inhalt der
+/// Zeile, wie ihn der Befund zeigt.
+pub fn manual_edit(js: &JsValue) -> Result<ManualEdit, JsValue> {
+    let required = |key| string(js, key)?.ok_or_else(|| invalid(key));
+    let line = get(js, "line")?
+        .and_then(|v| v.as_f64())
+        .filter(|n| *n >= 1.0 && n.fract() == 0.0)
+        .ok_or_else(|| invalid("line"))?;
+    Ok(ManualEdit::new(
+        line as u64,
+        &required("original")?,
+        required("text")?,
+    ))
 }
 
 /// Angabe `key`; `None`, wenn sie fehlt oder `null` ist.
@@ -46,16 +68,19 @@ fn boolean(js: &JsValue, key: &str) -> Result<Option<bool>, JsValue> {
         .transpose()
 }
 
+fn array(js: &JsValue, key: &str) -> Result<Option<Array>, JsValue> {
+    get(js, key)?
+        .map(|v| v.dyn_into().map_err(|_| invalid(key)))
+        .transpose()
+}
+
 fn list<T>(
     js: &JsValue,
     key: &str,
     parse: impl Fn(&str) -> Result<T, String>,
 ) -> Result<Vec<T>, JsValue> {
-    let Some(value) = get(js, key)? else {
-        return Ok(Vec::new());
-    };
-    let array: Array = value.dyn_into().map_err(|_| invalid(key))?;
-    array
+    array(js, key)?
+        .unwrap_or_default()
         .iter()
         .map(|v| {
             let s = v.as_string().ok_or_else(|| invalid(key))?;

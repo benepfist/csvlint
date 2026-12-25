@@ -2,7 +2,7 @@
 // Chrome/Edge über das Chrome DevTools Protocol, Firefox über WebDriver BiDi.
 // Auswahl über das erste Argument (chrome, firefox), Pfad über CHROME bzw. FIREFOX.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize } from "node:path";
@@ -63,8 +63,17 @@ async function connect(url, onEvent) {
       onEvent(message);
     }
   };
+  // sonst wartet ein Test nach einem Absturz des Browsers endlos
+  socket.onclose = () => {
+    for (const { reject } of pending.values()) reject(new Error("Verbindung zum Browser beendet"));
+    pending.clear();
+  };
   const send = (method, params = {}) =>
     new Promise((resolve, reject) => {
+      if (socket.readyState !== WebSocket.OPEN) {
+        reject(new Error("Verbindung zum Browser beendet"));
+        return;
+      }
       pending.set(++next, { resolve, reject });
       socket.send(JSON.stringify({ id: next, method, params }));
     });
@@ -252,7 +261,6 @@ export async function withPage(files, test) {
        * darf der Test Dateien lesen, die der Browser geschrieben hat.
        */
       async download(name) {
-        const file = join(downloads, name);
         const base64 = await page.until(async () => {
           const blob = window.savedBlob;
           if (!blob) return null;
@@ -261,10 +269,20 @@ export async function withPage(files, test) {
         });
         await page.run(() => void delete window.savedBlob);
         const content = Buffer.from(base64, "base64");
+        // gleichnamige Downloads überschreibt oder nummeriert der Browser: "name(1).csv"
+        const matches = (file) => file.replace(/ ?\(\d+\)(?=\.[^.]+$)/, "") === name;
+        const sizes = () =>
+          readdirSync(downloads).map((file) => [
+            file,
+            statSync(join(downloads, file), { throwIfNoEntry: false })?.size,
+          ]);
         await waitFor(
-          () => statSync(file, { throwIfNoEntry: false })?.size === content.length,
+          () => sizes().some(([file, size]) => matches(file) && size === content.length),
           `Download ${name}`,
-        );
+        ).catch((error) => {
+          const found = JSON.stringify(sizes());
+          throw new Error(`${error.message}, ${content.length} Bytes; vorhanden: ${found}`);
+        });
         return content;
       },
       /** Bildschirmfoto nach $SCREENSHOTS, falls gesetzt. */
@@ -281,8 +299,9 @@ export async function withPage(files, test) {
     });
     return await test(page);
   } finally {
-    await driver?.quit().catch(() => {});
-    await Promise.race([exited, sleep(5000)]);
+    // Der Browser beendet sich evtl., bevor er den Befehl beantwortet
+    driver?.quit().catch(() => {});
+    await Promise.race([exited, sleep(5000, null, { ref: false })]);
     if (browser.exitCode === null) browser.kill();
     driver?.close();
     server.closeAllConnections();
