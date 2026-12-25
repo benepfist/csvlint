@@ -1,0 +1,46 @@
+name: GitHub Pages
+
+# Veröffentlicht das Web-Paket des neuesten Releases. Läuft nach jedem
+# erfolgreichen Release; von Hand: gh workflow run pages.yml
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+
+jobs:
+  deploy:
+    name: Webseite veröffentlichen
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Web-Paket des Releases laden
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release download --pattern 'csvlint-web-v*.zip*'
+          sha256sum --check csvlint-web-v*.zip.sha256
+          unzip -q csvlint-web-v*.zip
+          rm csvlint-web-v*.zip csvlint-web-v*.sha256
+          mv csvlint-web-v* site
+          ls -lR site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

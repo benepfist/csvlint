@@ -1,6 +1,6 @@
 # csvlint im Browser (WebAssembly) – Plan
 
-Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: alle Phasen umgesetzt, ohne GitHub Pages; Safari noch ungetestet
+Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: alle Phasen umgesetzt; Safari noch ungetestet
 
 ## Ziel
 
@@ -155,11 +155,11 @@ die Vorschau auch während einer laufenden Prüfung sofort reagiert. Anders als 
 der Desktop-GUI stellt „Ausgangstext“ auch bei einer erneut bearbeiteten Zeile den
 Inhalt der Datei wieder her; er zählt dann nicht mehr als Korrektur.
 
-### 5. Tests, CI und Veröffentlichung ✅ (ohne GitHub Pages)
+### 5. Tests, CI und Veröffentlichung ✅
 
 - [x] CI: WASM-Build und Browsertests in Chrome und Firefox (eigene Skripte statt `wasm-bindgen-test`)
 - [x] Vergleichstest Web gegen CLI: UTF-8, Windows-1252, UTF-16, CRLF, BOM, `--fix all`
-- [ ] Bereitstellung auf GitHub Pages – zurückgestellt (Entscheidung vom 25.12.2026)
+- [x] Bereitstellung auf GitHub Pages: `pages.yml` veröffentlicht nach jedem Release dessen Web-Paket
 - [x] Web-Paket als Archiv im Release
 - [x] README und `PLAN.md` ergänzen
 

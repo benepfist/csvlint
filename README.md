@@ -141,6 +141,8 @@ csvlint-gui daten.csv        # Datei direkt öffnen und prüfen
 
 ## Im Browser
 
+**Direkt benutzen: <https://benepfist.github.io/csvlint/>**
+
 ![csvlint im Browser mit der Beispieldatei](docs/web.png)
 
 `csvlint-web` ist eine statische Webseite mit derselben Prüflogik. Die Prüfung
@@ -155,7 +157,9 @@ Bericht und bereinigte Datei sind dieselben wie bei der Kommandozeile.
 - Zeichen, die in der Kodierung der bereinigten Datei fehlen, werden erst beim
   Speichern gemeldet; die Zeilen fehlen dann in der Datei.
 
-**Bereitstellen:** Archiv auspacken und den Ordner über einen beliebigen
+Die Seite zeigt immer das neueste Release.
+
+**Selbst bereitstellen:** Archiv auspacken und den Ordner über einen beliebigen
 Webserver ausliefern. Dateien vom Typ `.wasm` sollten als `application/wasm`
 ausgeliefert werden. Direkt aus dem Dateisystem (`file://`) läuft die Seite nicht.
 
