@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "csvlint-cli"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "csvlint-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "encoding_rs",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "csvlint-gui"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "csvlint-core",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "csvlint-web"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
