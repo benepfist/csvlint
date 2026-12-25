@@ -941,6 +941,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "csvlint-web"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "console_error_panic_hook",
+ "csvlint-core",
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "ctor"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,6 +1,6 @@
 # csvlint im Browser (WebAssembly) – Plan
 
-Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: Phase 1 umgesetzt
+Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: Phasen 1 und 2 umgesetzt
 
 ## Ziel
 
@@ -88,22 +88,47 @@ eigenen Zustand zurück; die Weboberfläche hält ihren Zustand in JavaScript.
 **Fertig, wenn** alle bestehenden Tests ohne geänderte Erwartungen bestehen und ein
 neuer Test für Datei und Speicher dieselben Befunde und Ausgabebytes nachweist.
 
-### 2. WASM-Crate und Durchstich
+### 2. WASM-Crate und Durchstich ✅
 
-- [ ] Ziel `wasm32-unknown-unknown` einrichten, `csvlint-core` dafür bauen
-- [ ] Crate `csvlint-web` mit Bindings, `blob.rs` und Worker
-- [ ] eigenes Release-Profil; prüfen, ob `strip` und `panic = "abort"` mit
-      `wasm-bindgen` zusammenpassen
-- [ ] Minimalseite: Datei wählen, Textbericht anzeigen
-- [ ] Größe des Pakets sowie Tempo und Speicher mit einer Datei von etwa 100 MB messen
+- [x] Ziel `wasm32-unknown-unknown` einrichten, `csvlint-core` dafür bauen
+- [x] Crate `csvlint-web` mit Bindings, `blob.rs` und Worker
+- [x] eigenes Release-Profil `release-web`: `panic = "abort"` passt, `strip = true`
+      nicht (entfernt Angaben, die `wasm-bindgen` braucht)
+- [x] Minimalseite: Datei wählen, Textbericht anzeigen
+- [x] Größe des Pakets sowie Tempo und Speicher mit einer Datei von etwa 100 MB messen
 
 **Fertig, wenn** `examples/beispiel.csv` im Browser denselben Bericht liefert wie die CLI.
+
+Bauen und testen (Node.js, Browsertest mit Chrome oder Edge):
+
+```
+node crates/csvlint-web/build.mjs            # → target/web
+node crates/csvlint-web/tests/browser.mjs    # Vergleich mit der CLI
+```
+
+Der Browsertest deckt den Vergleichstest aus Phase 5 bereits ab; dort fehlt noch
+die Einbindung in die CI.
+
+Messung vom 25.12.2026 (Edge ohne Fenster, ein Lauf je Wert, Vergleich mit dem
+CLI-Release-Build 0.5.0, der zusätzlich in Dateien schreibt):
+
+| Fall | Browser | CLI |
+|---|---|---|
+| 100 MB, 1 % Fehler, mit bereinigter Datei | 3,8 s | 3,2 s |
+| … mit Typprüfung und allen Korrekturen | 9,7 s | 7,8 s |
+| 20 MB, jede Zeile fehlerhaft (625.000 Befunde) | 13–16 s | 2,4 s |
+
+WASM 478 KB (gzip 246 KB). WASM-Speicher unter 7 MB, unabhängig von der
+Dateigröße; bei 625.000 Befunden belegt die Seite rund 190 MB. Teuer ist die
+Übergabe der einzelnen Befunde an JavaScript. `opt-level = "s"` spart gepackt nur
+12 KB, daher bleibt es bei Stufe 3.
 
 ### 3. Oberfläche, erste nutzbare Version
 
 - [ ] Datei wählen und Drag & Drop, Hinweis „Datei bleibt auf diesem Gerät“
 - [ ] Trennzeichen, Kodierung, Kopfzeile, Typprüfung, alle acht Korrekturen
 - [ ] Spalten: Freitext und Typ
+- [ ] Übergabe vieler Befunde beschleunigen oder Anzahl in der Anzeige begrenzen
 - [ ] Befundliste mit Filter und Markierungen; nur sichtbare Zeilen im DOM
 - [ ] Details als Rohzeile, Zusammenfassung, Fortschritt, Abbrechen
 - [ ] Download von bereinigter Datei (mit Ausgabekodierung) und Bericht
@@ -131,7 +156,7 @@ Kann nach einer ersten Veröffentlichung folgen.
 
 | Risiko | Umgang |
 |---|---|
-| Große Dateien: bereinigte Ausgabe und Befunde liegen im Speicher | in Phase 2 messen, Grenze dokumentieren, bei Bedarf Befunde in der Anzeige begrenzen |
+| Große Dateien: bereinigte Ausgabe und Befunde liegen im Speicher | Speicher bei 100 MB unkritisch (gemessen); sehr viele Befunde in Phase 3 behandeln |
 | Phase 1 ändert die Schnittstelle, die CLI und GUI nutzen | zuerst und als eigener Commit, bestehende Tests als Absicherung |
 | Zwei Oberflächen laufen auseinander | Texte und Logik im Core, Vergleichstests |
 | Versionen von `wasm-bindgen` und CLI-Werkzeug weichen ab | Version in CI aus `Cargo.lock` lesen |
