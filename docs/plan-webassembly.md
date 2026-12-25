@@ -1,6 +1,6 @@
 # csvlint im Browser (WebAssembly) – Plan
 
-Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: Phasen 1 bis 3 umgesetzt, Safari noch ungetestet
+Branch: `feature/webassembly` · Stand: 25.12.2026 (v0.5.1) · Status: Phasen 1, 2, 3 und 5 umgesetzt, ohne GitHub Pages; Safari noch ungetestet
 
 ## Ziel
 
@@ -110,9 +110,6 @@ node crates/csvlint-web/tests/browser.mjs    # Vergleich mit der CLI
 node crates/csvlint-web/tests/ui.mjs         # Bedienung der Seite
 ```
 
-Der Browsertest deckt den Vergleichstest aus Phase 5 bereits ab; dort fehlt noch
-die Einbindung in die CI.
-
 Messung vom 25.12.2026 (Edge ohne Fenster, ein Lauf je Wert, Vergleich mit dem
 CLI-Release-Build 0.5.0, der zusätzlich in Dateien schreibt):
 
@@ -154,13 +151,13 @@ meldet erst das Speichern der bereinigten Datei; die Anzeige wird dann aktualisi
 
 Kann nach einer ersten Veröffentlichung folgen.
 
-### 5. Tests, CI und Veröffentlichung
+### 5. Tests, CI und Veröffentlichung ✅ (ohne GitHub Pages)
 
-- [ ] CI: WASM-Build und Browsertest (`wasm-bindgen-test`, headless)
-- [ ] Vergleichstest Web gegen CLI: UTF-8, Windows-1252, UTF-16, CRLF, BOM, `--fix all`
-- [ ] Bereitstellung auf GitHub Pages, ausgelöst durch Versions-Tags
-- [ ] Web-Paket als Archiv im Release
-- [ ] README und `PLAN.md` ergänzen
+- [x] CI: WASM-Build und Browsertests in Chrome und Firefox (eigene Skripte statt `wasm-bindgen-test`)
+- [x] Vergleichstest Web gegen CLI: UTF-8, Windows-1252, UTF-16, CRLF, BOM, `--fix all`
+- [ ] Bereitstellung auf GitHub Pages – zurückgestellt (Entscheidung vom 25.12.2026)
+- [x] Web-Paket als Archiv im Release
+- [x] README und `PLAN.md` ergänzen
 
 ## Risiken
 
@@ -176,4 +173,5 @@ Kann nach einer ersten Veröffentlichung folgen.
 1. ~~Oberfläche~~: A (HTML)
 2. **Umfang der ersten Version:** Phase 3 genügt (empfohlen) oder erst mit
    manueller Korrektur aus Phase 4?
-3. **Bereitstellung:** GitHub Pages (empfohlen) oder eigener Webserver?
+3. **Bereitstellung:** vorerst keine öffentliche Seite; das Web-Paket im Release
+   lässt sich auf einem eigenen Webserver einsetzen.

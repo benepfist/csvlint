@@ -1,0 +1,20 @@
+name: Webseite bauen
+description: Baut csvlint für den Browser nach target/web (Linux-Runner)
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+    - name: wasm-bindgen installieren
+      shell: bash
+      run: |
+        bash .github/actions/build-web/install-wasm-bindgen.sh "$RUNNER_TEMP/wasm-bindgen"
+        echo "$RUNNER_TEMP/wasm-bindgen" >> "$GITHUB_PATH"
+    - name: Webseite bauen
+      shell: bash
+      run: node crates/csvlint-web/build.mjs
