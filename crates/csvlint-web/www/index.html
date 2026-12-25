@@ -51,6 +51,11 @@
       <fieldset id="fixes">
         <legend>Automatische Korrekturen</legend>
       </fieldset>
+      <fieldset id="edits" hidden>
+        <legend>Manuelle Korrekturen</legend>
+        <div id="edit-list"></div>
+        <button type="button" id="discard-all">Alle verwerfen</button>
+      </fieldset>
       <fieldset class="segments">
         <legend>Kodierung der bereinigten Datei</legend>
         <label><input type="radio" name="outEncoding" value="" checked><span>wie Eingabe</span></label>
@@ -88,10 +93,15 @@
           <p id="empty" hidden></p>
         </section>
         <section id="detail" aria-label="Details zum Befund" hidden>
-          <h2 id="detail-title"></h2>
-          <button type="button" id="detail-close">Schließen</button>
+          <div class="title">
+            <h2 id="detail-title"></h2>
+            <button type="button" id="detail-table" aria-pressed="false">Tabelle</button>
+            <button type="button" id="detail-edit"></button>
+            <button type="button" id="detail-close">Schließen</button>
+          </div>
           <p id="detail-message"></p>
           <pre id="detail-content" tabindex="0" aria-label="Zeileninhalt"></pre>
+          <table id="detail-fields" class="fields" aria-label="Felder der Zeile"></table>
         </section>
       </div>
     </main>
@@ -104,6 +114,23 @@
         <button type="button" id="cancel">Abbrechen</button>
       </span>
     </footer>
+
+    <dialog id="editor" aria-labelledby="editor-title">
+      <form method="dialog">
+        <h2 id="editor-title"></h2>
+        <p class="hint">⏎ steht für einen Zeilenumbruch im Feld. Enter übernimmt, Esc bricht ab. Die Korrektur gilt für die Prüfung und die bereinigte Datei; die Originaldatei bleibt unverändert.</p>
+        <textarea id="editor-text" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Neuer Inhalt der Zeile" aria-describedby="editor-notes" placeholder="(leer – die Zeile wird entfernt)"></textarea>
+        <ul id="editor-notes" aria-live="polite"></ul>
+        <div class="preview" tabindex="0" role="region" aria-label="Vorschau der Felder"><table id="editor-fields" class="fields"></table></div>
+        <div class="actions">
+          <button type="button" id="editor-reset">Ausgangstext</button>
+          <button type="button" id="editor-discard">Korrektur verwerfen</button>
+          <span></span>
+          <button type="button" id="editor-cancel">Abbrechen</button>
+          <button type="submit" id="editor-apply" class="primary">Übernehmen und neu prüfen</button>
+        </div>
+      </form>
+    </dialog>
     <noscript>csvlint braucht JavaScript und WebAssembly.</noscript>
   </body>
 </html>

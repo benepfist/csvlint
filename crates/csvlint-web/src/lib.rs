@@ -1,8 +1,9 @@
 //! csvlint im Browser: Bindings zwischen `csvlint-core` und JavaScript.
 //!
-//! Alle Funktionen blockieren und lesen mit `FileReaderSync`; sie laufen daher
-//! nur in einem Web Worker (`www/worker.js`). Abgebrochen wird ein Lauf, indem
-//! die Seite den Worker beendet.
+//! `inspect`, `check` und `report` blockieren und lesen mit `FileReaderSync`; sie
+//! laufen daher nur in einem Web Worker (`www/worker.js`). Abgebrochen wird ein
+//! Lauf, indem die Seite den Worker beendet. `fields` und `preview_edit` arbeiten
+//! auf einer einzelnen Zeile und laufen direkt in der Seite.
 //!
 //! Während des Laufs erhält `on_event` Objekte der Form
 //! - `{type: "progress", phase, bytes, total}`
@@ -14,6 +15,8 @@ mod options;
 
 use std::io::Write;
 
+use csvlint_core::parse::parse;
+use csvlint_core::preview::{NoteLevel, edit_notes};
 use csvlint_core::report::{Reporter, describe_eol, display_delimiter};
 use csvlint_core::wording::fix_label;
 use csvlint_core::{Control, Fix, Outcome, inspect_source, run_source};
@@ -22,7 +25,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::Blob;
 
 use blob::{BlobSource, BlobWriter};
-use events::Events;
+use events::{Events, utf16_ranges};
 
 #[wasm_bindgen(start)]
 fn start() {
@@ -41,6 +44,48 @@ pub fn fixes() -> Array {
             ])
         })
         .collect()
+}
+
+/// Felder einer Zeile als `[[start, end]]` in UTF-16-Positionen.
+#[wasm_bindgen]
+pub fn fields(content: &str, delimiter: char) -> Array {
+    let ranges: Vec<_> = parse(content.as_bytes(), delimiter as u8)
+        .fields
+        .iter()
+        .map(|f| f.start..f.end)
+        .collect();
+    utf16_ranges(content, &ranges)
+        .into_iter()
+        .map(|r| Array::of2(&(r.start as f64).into(), &(r.end as f64).into()))
+        .collect()
+}
+
+/// Prüft eine manuelle Korrektur (wie in `manualEdits`) während der Eingabe:
+/// `{notes: [{level, text}], valid}`; `valid` = kann übernommen werden.
+#[wasm_bindgen]
+pub fn preview_edit(
+    edit: &JsValue,
+    delimiter: char,
+    columns: usize,
+    encoding: &str,
+) -> Result<JsValue, JsValue> {
+    let edit = options::manual_edit(edit)?;
+    let notes: Array = edit_notes(&edit, delimiter as u8, columns, encoding)
+        .into_iter()
+        .map(|(level, text)| {
+            let level = match level {
+                NoteLevel::Ok => "ok",
+                NoteLevel::Info => "hint",
+                NoteLevel::Warning => "warning",
+                NoteLevel::Error => "error",
+            };
+            object(&[("level", level.into()), ("text", text.into())])
+        })
+        .collect();
+    Ok(object(&[
+        ("notes", notes.into()),
+        ("valid", edit.unencodable(encoding).is_empty().into()),
+    ]))
 }
 
 /// Erkennt Kodierung, Trennzeichen und Spalten:

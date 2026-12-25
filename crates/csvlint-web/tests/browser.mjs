@@ -151,6 +151,8 @@ try {
 
     const invalid = await page.run(runJob, "/test/0.csv", "check", { fixes: "all" });
     assert.match(invalid.error, /'fixes'/);
+    const noText = await page.run(runJob, "/test/0.csv", "check", { manualEdits: [{ line: 3 }] });
+    assert.match(noText.error, /'original'/);
     console.log("ok  ungültige Einstellungen");
 
     assert.deepEqual(page.problems, [], "Fehler in der Browserkonsole");

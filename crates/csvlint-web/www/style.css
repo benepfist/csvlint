@@ -199,6 +199,7 @@ legend {
 }
 
 .segments input:checked + span,
+#detail-table[aria-pressed="true"],
 .column button[aria-pressed="true"] {
   border-color: var(--accent);
   background: var(--accent);
@@ -493,10 +494,10 @@ mark {
 }
 
 #detail {
-  display: grid;
+  display: flex;
   flex: none;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 8px 12px;
+  flex-direction: column;
+  gap: 8px;
   max-height: 40%;
   overflow-y: auto;
   border: 1px solid var(--border);
@@ -505,15 +506,27 @@ mark {
   background: var(--panel);
 }
 
+#detail .title,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+#detail .title button {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
 #detail h2 {
-  align-self: center;
+  flex: 1;
   color: var(--fg);
   font-size: inherit;
 }
 
 #detail p,
 #detail pre {
-  grid-column: 1 / -1;
   overflow-wrap: anywhere;
 }
 
@@ -523,6 +536,145 @@ mark {
   background: var(--bg);
   font-family: var(--mono);
   white-space: pre-wrap;
+}
+
+/* Felder einer Zeile */
+
+.fields {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.fields th,
+.fields td {
+  border-bottom: 1px solid var(--hover);
+  padding: 2px 6px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.fields th {
+  overflow: hidden;
+  color: var(--muted);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fields .number {
+  width: 48px;
+}
+
+.fields .name {
+  width: 180px;
+}
+
+.fields td {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.fields .blank {
+  color: var(--muted);
+}
+
+.fields .wrong {
+  background: var(--error-bg);
+}
+
+.fields .wrong .name,
+.fields .wrong .blank {
+  color: var(--error);
+}
+
+/* Manuelle Korrektur */
+
+#edit-list {
+  display: grid;
+  gap: 4px;
+}
+
+#edit-list div {
+  display: flex;
+  gap: 4px;
+}
+
+#edit-list button:first-child {
+  flex: 1;
+  text-align: left;
+}
+
+#edits button {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+dialog {
+  width: min(1100px, 92vw);
+  max-height: 90dvh;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  background: var(--panel);
+  color: inherit;
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+dialog h2 {
+  font-size: 17px;
+}
+
+textarea {
+  width: 100%;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+  font-family: var(--mono);
+  resize: vertical;
+}
+
+#editor-notes {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+#editor-notes .ok {
+  color: var(--ok);
+}
+
+#editor-notes .hint {
+  font-size: inherit;
+}
+
+#editor-notes .warning,
+#editor-notes .error {
+  color: var(--fg);
+}
+
+.preview {
+  max-height: 40dvh;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.actions span {
+  flex: 1;
 }
 
 footer {
@@ -590,6 +742,14 @@ progress {
 
   #detail {
     max-height: none;
+  }
+
+  .fields .number {
+    width: 36px;
+  }
+
+  .fields .name {
+    width: 110px;
   }
 
   footer {

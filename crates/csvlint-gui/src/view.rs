@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use csvlint_core::parse::parse;
+use csvlint_core::preview::{NoteLevel, edit_notes};
 use csvlint_core::report::{describe_eol, display_delimiter};
 use csvlint_core::wording::{fix_label, gui_wording};
 use csvlint_core::{FileInfo, Fix, Issue, ManualEdit, Outcome, Phase, Severity};
@@ -73,6 +74,15 @@ fn severity_plural(s: Severity) -> &'static str {
         Severity::Error => "Fehler",
         Severity::Warning => "Warnungen",
         Severity::Info => "Hinweise",
+    }
+}
+
+fn note_color(level: NoteLevel) -> u32 {
+    match level {
+        NoteLevel::Ok => c().ok,
+        NoteLevel::Info => c().muted,
+        NoteLevel::Warning => c().warning,
+        NoteLevel::Error => c().error,
     }
 }
 
@@ -1260,46 +1270,8 @@ impl CsvLint {
         let existing = self.settings.manual_edits.iter().any(|e| e.line == ed.line);
 
         // Prüfung des neuen Inhalts, während getippt wird
-        let mut notes: Vec<(u32, String)> = Vec::new();
-        let unencodable = edit.unencodable(info.encoding);
-        if text.is_empty() {
-            notes.push((c().muted, "Leerer Inhalt: Die Zeile wird entfernt.".into()));
-        } else {
-            let parsed = parse(text.as_bytes(), info.delimiter);
-            let found = parsed.fields.len();
-            let expected = info.columns.len();
-            if !parsed.complete {
-                notes.push((c().error, "Anführungszeichen wird nicht geschlossen".into()));
-            } else if expected > 0 && found != expected {
-                notes.push((c().error, format!("{found} Felder, erwartet {expected}")));
-            } else {
-                notes.push((c().ok, format!("{found} Felder")));
-            }
-            for &field in &parsed.quote_errors {
-                notes.push((
-                    c().error,
-                    format!(
-                        "Anführungszeichen in Feld {} nicht korrekt maskiert",
-                        field + 1
-                    ),
-                ));
-            }
-        }
-        if !unencodable.is_empty() {
-            let chars: String = unencodable.iter().collect();
-            notes.push((
-                c().error,
-                format!("Zeichen in {} nicht darstellbar: {chars}", info.encoding),
-            ));
-        }
-        if text.contains('\u{FFFD}') {
-            notes.push((
-                c().warning,
-                "Enthält � (ungültige Zeichen aus der Datei) – bitte durch das richtige Zeichen ersetzen"
-                    .into(),
-            ));
-        }
-        let can_apply = unencodable.is_empty();
+        let notes = edit_notes(&edit, info.delimiter, info.columns.len(), info.encoding);
+        let can_apply = edit.unencodable(info.encoding).is_empty();
 
         let dialog = div()
             .id("editor")
@@ -1343,7 +1315,7 @@ impl CsvLint {
             .children(
                 notes
                     .into_iter()
-                    .map(|(color, note)| div().text_color(rgb(color)).child(note)),
+                    .map(|(level, note)| div().text_color(rgb(note_color(level))).child(note)),
             )
             .child(
                 div()

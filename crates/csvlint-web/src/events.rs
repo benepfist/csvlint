@@ -112,7 +112,7 @@ fn utf16_len(text: &str) -> usize {
 
 /// Rechnet Byte-Bereiche (UTF-8, aufsteigend, auf Zeichengrenzen) in
 /// UTF-16-Positionen um, wie JavaScript sie für Zeichenketten verwendet.
-fn utf16_ranges(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
+pub fn utf16_ranges(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
     let (mut byte, mut utf16) = (0, 0);
     let mut advance = |to: usize| {
         utf16 += utf16_len(&text[byte..to]);

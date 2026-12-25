@@ -2,7 +2,7 @@
 //   node crates/csvlint-web/tests/ui.mjs [chrome|firefox]
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -108,6 +108,83 @@ try {
     await page.until((n) => document.querySelectorAll(".row").length === n, rows);
     ok("Liste, Details, Tastatur und Filter");
 
+    // Tabelle: Zeile 5 hat ein Feld zu viel
+    const open = (line) =>
+      page.run((prefix) => {
+        const row = [...document.querySelectorAll(".row")].find((r) => r.firstChild.textContent === prefix);
+        row.click();
+      }, String(line));
+    await open(5);
+    await page.run(click, "#detail-table");
+    assert.equal(await page.run(count, "#detail-fields tr"), 5);
+    assert.equal(await page.run(text, "#detail-fields tr.wrong .name"), "(überzählig)");
+    assert.equal(await page.run(text, "#detail-fields mark"), "viele");
+    assert.ok(await page.run(() => document.querySelector("#detail-content").hidden));
+    await page.screenshot(`${browser}-tabelle`);
+    ok("Detailansicht als Tabelle");
+
+    // Manuelle Korrektur: wie die Kommandozeile mit einer entsprechend geänderten Datei
+    const type = (value) => {
+      const field = document.querySelector("#editor-text");
+      field.value = value;
+      field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    };
+    const enter = () =>
+      document
+        .querySelector("#editor-text")
+        .dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await page.run(click, "#detail-edit");
+    assert.equal(await page.run(() => document.querySelector("#editor-text").value), "3;Fehler;zu;viele;03.03.2026");
+    assert.equal(await page.run(text, "#editor-notes"), "5 Felder, erwartet 4");
+    await page.run(type, "3;ä\nb;5;03.03.2026");
+    assert.equal(await page.run(() => document.querySelector("#editor-text").value), "3;ä⏎b;5;03.03.2026");
+    await page.run(type, "3;Größe 🦀;5;03.03.2026");
+    assert.equal(await page.run(text, "#editor-notes"), "4 Felder");
+    assert.equal(await page.run(text, "#editor-fields tr:nth-child(3) td"), "5");
+    await page.screenshot(`${browser}-editor`);
+    await page.run(enter);
+    await settled();
+    assert.ok(await page.run(() => !document.querySelector("#editor").open));
+    assert.equal((await page.run(stats)).fehlerhaft, "2");
+    assert.equal(await page.run(text, "#edit-list button"), "Zeile 5");
+
+    // leerer Inhalt entfernt die Zeile
+    await page.until(() => [...document.querySelectorAll(".row .line")].some((l) => l.textContent === "6"));
+    await open(6);
+    await page.run(click, "#detail-edit");
+    await page.run(type, "");
+    assert.match(await page.run(text, "#editor-notes"), /wird entfernt/);
+    await page.run(click, "#editor-apply");
+    await settled();
+    assert.equal((await page.run(stats)).fehlerhaft, "1");
+
+    const edited = join(dir, "geaendert.csv");
+    const lines = readFileSync(example, "utf8").split("\r\n");
+    lines[4] = "3;Größe 🦀;5;03.03.2026";
+    lines[5] = "";
+    writeFileSync(edited, lines.join("\r\n"));
+    const editedOut = join(dir, "geaendert-out.csv");
+    spawnSync(cli, [edited, ...args.slice(1), "--out", editedOut]);
+    await page.run(click, "#save-clean");
+    const again = await page.download("beispiel_bereinigt.csv");
+    assert.equal(again.toString(), readFileSync(editedOut, "utf8"));
+    await settled();
+
+    // erneut öffnen: Korrektur im Feld, Ausgangstext wiederherstellbar
+    await page.run(click, "#edit-list button");
+    assert.equal(await page.run(() => document.querySelector("#editor-text").value), lines[4]);
+    await page.run(click, "#editor-reset");
+    assert.equal(await page.run(() => document.querySelector("#editor-text").value), "3;Fehler;zu;viele;03.03.2026");
+    await page.run(click, "#editor-apply");
+    await settled();
+    assert.equal(await page.run(count, "#edit-list div"), 1);
+    await page.run(click, "#discard-all");
+    await settled();
+    assert.ok(await page.run(() => document.querySelector("#edits").hidden));
+    assert.equal((await page.run(stats)).fehlerhaft, "3");
+    assert.equal((await page.run(stats)).repariert, "1");
+    ok("manuelle Korrektur, Entfernen und Verwerfen");
+
     const background = () => getComputedStyle(document.body).backgroundColor;
     await page.run(click, "[name=theme][value=light]");
     assert.equal(await page.run(background), "rgb(245, 246, 248)");
@@ -122,6 +199,9 @@ try {
     await settled();
     await page.until(() => document.querySelector(".row .content")?.textContent.includes("<img"));
     await page.run(click, ".row");
+    assert.match(await page.run(text, "#detail-fields"), /<img src=x>/);
+    assert.equal(await page.run(count, "img"), 0);
+    await page.run(click, "#detail-table");
     assert.match(await page.run(text, "#detail-content"), /<img src=x>/);
     assert.equal(await page.run(count, "img, #file-name b"), 0);
     // andere Spalten: spaltenbezogene Einstellungen sind zurückgesetzt

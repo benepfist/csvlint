@@ -58,6 +58,7 @@ crates/
       validator.rs         Prüfungen, Reparatur der Freitext-Spalte, Korrekturen (2. Durchlauf)
       output.rs            bereinigte Datei: Originalbytes oder umkodiert, LF, ohne BOM
       report.rs            Textbericht und Zusammenfassung
+      preview.rs           Hinweise zu einer manuellen Korrektur während der Eingabe
       wording.rs           Texte für grafische Oberflächen (statt CLI-Optionen)
   csvlint-cli/              Kommandozeile (Binary `csvlint`)
     src/main.rs            Argumente → csvlint_core::run → Bericht → Exit-Code
@@ -375,9 +376,8 @@ git push origin main v0.2.0
 7c. **Weitere Korrekturen** ✅ – umgebrochene Zeilen (`--fix join`), einzelnes CR
    (`--fix cr`), offene Anführungszeichen (`--fix unclosed`), fehlende Felder
    (`--fix fill`)
-7d. **Browser** ✅ – `csvlint-web` als WebAssembly mit HTML-Oberfläche; offen sind
-   Tabellenansicht, manuelle Korrektur und ein Test in Safari
-   (`docs/plan-webassembly.md`)
+7d. **Browser** ✅ – `csvlint-web` als WebAssembly mit HTML-Oberfläche; offen
+   ist ein Test in Safari (`docs/plan-webassembly.md`)
 8. **GUI-Ausbau (optional)** – Tastaturkürzel, freie Eingabe von Trennzeichen,
    Einstellungen merken, zuletzt geöffnete Dateien, Vorschau der Datei
 
