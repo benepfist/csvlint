@@ -43,7 +43,8 @@ crates/
       lib.rs               öffentliche Schnittstelle (Re-Exporte)
       check.rs             kompletter Prüflauf: Options → run() → Outcome;
                            Befunde per Callback, Fortschritt/Abbruch über Control;
-                           inspect(): Kodierung, Trennzeichen, Spalten vorab
+                           inspect(): Kodierung, Trennzeichen, Spalten vorab;
+                           run_source()/inspect_source(): dasselbe ohne Dateipfade
       encoding.rs          Kodierung erkennen und parsen, BOM, strikt dekodieren, kodieren (inkl. UTF-16)
       delimiter.rs         Trennzeichen erkennen und parsen
       parse.rs             Zerlegung eines Datensatzes in Felder (RFC 4180) mit Quote-Fehlern
@@ -57,6 +58,7 @@ crates/
       validator.rs         Prüfungen, Reparatur der Freitext-Spalte, Korrekturen (2. Durchlauf)
       output.rs            bereinigte Datei: Originalbytes oder umkodiert, LF, ohne BOM
       report.rs            Textbericht und Zusammenfassung
+      wording.rs           Texte für grafische Oberflächen (statt CLI-Optionen)
   csvlint-cli/              Kommandozeile (Binary `csvlint`)
     src/main.rs            Argumente → csvlint_core::run → Bericht → Exit-Code
     src/cli.rs             clap-Definition, Einbindestrich-Optionen, Cli → Options
@@ -84,8 +86,13 @@ let outcome = run(&opts, &control, |issue| {     // Befund sofort, während des 
 println!("{} fehlerhaft", outcome.summary.invalid);
 ```
 
-- `Options` entspricht den CLI-Optionen (ohne `--report`); `None` heißt
-  „automatisch erkennen“.
+- `Options` entspricht den CLI-Optionen (ohne `--report`): die Pfade `input` und
+  `out` sowie `check` (`CheckOptions`) mit allen übrigen Einstellungen; `None`
+  heißt „automatisch erkennen“.
+- Ohne Dateisystem (z.B. im Browser): `run_source` und `inspect_source` lesen aus
+  einer beliebigen `Source` (Daten im Speicher, eigene Umsetzung) und schreiben
+  die bereinigten Daten in ein `Write`. Bei Fehler oder Abbruch verwirft der
+  Aufrufer bereits geschriebene Daten selbst.
 - `Control` liefert `progress()` (Abschnitt, gelesene Bytes, Dateigröße) und
   `cancel()`. Ein abgebrochener Lauf endet mit dem Fehler `Cancelled`
   (`err.is::<Cancelled>()`); eine angefangene bereinigte Datei wird entfernt.
@@ -117,7 +124,7 @@ println!("{} fehlerhaft", outcome.summary.invalid);
   nach der Auswahl.
 - **Einstellungen ohne Texteingabe:** Alle Einstellungen sind Auswahlen
   (Trennzeichen und Kodierungen aus festen Listen, Spalten aus der Vorschau).
-- **Manuelle Korrektur:** `Options::manual_edits` (`fix::ManualEdit`: Startzeile,
+- **Manuelle Korrektur:** `CheckOptions::manual_edits` (`fix::ManualEdit`: Startzeile,
   Anzahl ersetzter physischer Zeilen, neuer Inhalt in der Form von
   `Issue::content`). `RecordReader::with_replacements` setzt den Ersatz beim
   Lesen ein – für alle Durchläufe (Erkennung, Typen, Prüfung, Ausgabe); danach

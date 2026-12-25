@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use clap::Parser;
 use csvlint_core::encoding::Encoding;
 
-use csvlint_core::Options;
 use csvlint_core::check::DEFAULT_MAX_RECORD_LINES;
 use csvlint_core::delimiter::parse_delimiter;
 use csvlint_core::encoding::parse_encoding;
 use csvlint_core::fix::{Fixes, combine, parse_fixes};
 use csvlint_core::types::{ColumnTypeSpec, parse_column_type_spec};
+use csvlint_core::{CheckOptions, Options};
 
 /// Validiert eine CSV-Datei und meldet fehlerhafte Zeilen.
 #[derive(Parser, Debug)]
@@ -101,17 +101,19 @@ impl Cli {
     pub fn options(&self) -> Options {
         Options {
             input: self.input.clone(),
-            delimiter: self.delimiter,
-            encoding: self.encoding,
             out: self.out.clone(),
-            out_encoding: self.out_encoding,
-            text_column: self.text_column.clone(),
-            has_header: !self.no_header,
-            type_check: self.type_check,
-            column_types: self.column_type.clone(),
-            fixes: combine(&self.fix),
-            max_record_lines: self.max_record_lines,
-            manual_edits: Vec::new(),
+            check: CheckOptions {
+                delimiter: self.delimiter,
+                encoding: self.encoding,
+                out_encoding: self.out_encoding,
+                text_column: self.text_column.clone(),
+                has_header: !self.no_header,
+                type_check: self.type_check,
+                column_types: self.column_type.clone(),
+                fixes: combine(&self.fix),
+                max_record_lines: self.max_record_lines,
+                manual_edits: Vec::new(),
+            },
         }
     }
 }

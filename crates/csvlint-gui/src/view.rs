@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use csvlint_core::parse::parse;
 use csvlint_core::report::{describe_eol, display_delimiter};
+use csvlint_core::wording::{fix_label, gui_wording};
 use csvlint_core::{FileInfo, Fix, Issue, ManualEdit, Outcome, Phase, Severity};
 use gpui::{
     AnyElement, App, Context, Div, Entity, ExternalPaths, Focusable, FontWeight, KeyBinding,
@@ -72,36 +73,6 @@ fn severity_plural(s: Severity) -> &'static str {
         Severity::Error => "Fehler",
         Severity::Warning => "Warnungen",
         Severity::Info => "Hinweise",
-    }
-}
-
-/// Die Meldungen aus dem Core nennen CLI-Optionen; in der GUI heißen die
-/// Bedienelemente anders.
-fn gui_wording(text: &str) -> String {
-    let mut text = text.to_string();
-    for fix in Fix::ALL {
-        text = text.replace(
-            &format!("(Korrektur: --fix {fix})"),
-            &format!("(Korrektur: „{}“)", fix_label(fix)),
-        );
-    }
-    text.replace("siehe --text-column", "Freitext-Spalte festlegen")
-        .replace("(--out schreibt LF)", "(bereinigte Datei erhält LF)")
-        .replace("--out schreibt ohne BOM", "bereinigte Datei ohne BOM")
-        .replace(" (--encoding)", "")
-}
-
-/// Kurze Beschriftung einer Korrektur für die Seitenleiste.
-fn fix_label(fix: Fix) -> &'static str {
-    match fix {
-        Fix::Trailing => "Leere Felder am Ende entfernen",
-        Fix::Quotes => "Anführungszeichen maskieren",
-        Fix::Eol => "Zeilenende am Dateiende ergänzen",
-        Fix::Header => "Spaltennamen eindeutig machen",
-        Fix::Join => "Umgebrochene Zeilen zusammenführen",
-        Fix::Cr => "Einzelne CR-Zeichen bereinigen",
-        Fix::Unclosed => "Offene Anführungszeichen reparieren",
-        Fix::Fill => "Fehlende Felder auffüllen",
     }
 }
 
@@ -1585,54 +1556,5 @@ impl Render for CsvLint {
             )
             .child(self.render_status(cx))
             .children(self.render_editor(cx))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use csvlint_core::IssueKind;
-    use csvlint_core::validator::FileBom;
-
-    /// Schlägt fehl, wenn sich die Texte im Core ändern und die Ersetzung
-    /// nicht mehr greift.
-    #[test]
-    fn gui_wording_removes_cli_options() {
-        let kinds = [
-            IssueKind::FieldCount {
-                expected: 2,
-                found: 3,
-            },
-            IssueKind::LineEndings {
-                crlf: 1,
-                cr: 0,
-                total: 1,
-            },
-            IssueKind::FileBom(FileBom {
-                bom: "UTF-8",
-                read_as: None,
-            }),
-            IssueKind::FileBom(FileBom {
-                bom: "UTF-16LE",
-                read_as: Some("UTF-8"),
-            }),
-            IssueKind::FinalLineBreak { added: false },
-            IssueKind::LoneCr { fixed: false },
-            IssueKind::UnclosedQuote,
-            IssueKind::FieldCount {
-                expected: 3,
-                found: 2,
-            },
-            IssueKind::ColumnName {
-                column: 1,
-                name: String::new(),
-                problem: csvlint_core::fix::NameProblem::Empty,
-                renamed: None,
-            },
-        ];
-        for kind in kinds {
-            let text = gui_wording(&kind.to_string());
-            assert!(!text.contains("--"), "{text}");
-        }
     }
 }

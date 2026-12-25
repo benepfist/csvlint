@@ -215,15 +215,16 @@ impl Settings {
     /// angesprochen, damit auch gleichnamige Spalten eindeutig sind.
     pub fn options(&self, input: &Path) -> Options {
         let mut opts = Options::new(input);
-        opts.delimiter = self.delimiter.value();
-        opts.encoding = self.encoding.value();
-        opts.has_header = self.has_header;
-        opts.type_check = self.type_check;
-        opts.out_encoding = self.out_encoding.value();
-        opts.fixes = self.fixes;
-        opts.manual_edits = self.manual_edits.clone();
-        opts.text_column = self.text_column.map(|i| (i + 1).to_string());
-        opts.column_types = self
+        let check = &mut opts.check;
+        check.delimiter = self.delimiter.value();
+        check.encoding = self.encoding.value();
+        check.has_header = self.has_header;
+        check.type_check = self.type_check;
+        check.out_encoding = self.out_encoding.value();
+        check.fixes = self.fixes;
+        check.manual_edits = self.manual_edits.clone();
+        check.text_column = self.text_column.map(|i| (i + 1).to_string());
+        check.column_types = self
             .column_types
             .iter()
             .enumerate()
@@ -261,7 +262,7 @@ mod tests {
             column_types: vec![None, None, Some(ColumnType::Number)],
             ..Settings::default()
         };
-        let opts = settings.options(Path::new("x.csv"));
+        let opts = settings.options(Path::new("x.csv")).check;
         assert_eq!(opts.delimiter, Some(b';'));
         assert_eq!(opts.encoding.map(|e| e.name()), Some("windows-1252"));
         assert_eq!(opts.text_column.as_deref(), Some("2"));
