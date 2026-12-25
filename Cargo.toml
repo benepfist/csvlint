@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/csvlint-core", "crates/csvlint-cli", "crates/csvlint-gui"]
+members = ["crates/csvlint-core", "crates/csvlint-cli", "crates/csvlint-gui", "crates/csvlint-web"]
 
 [workspace.package]
 version = "0.5.1"
@@ -22,3 +22,9 @@ lto = true          # Optimierung über Crate-Grenzen hinweg
 codegen-units = 1   # bessere Optimierung, langsamerer Build
 panic = "abort"     # kein Unwinding nötig für ein CLI-Tool
 strip = true        # Debug-Symbole entfernen
+
+# Webseite: wie release. `strip = true` würde Angaben entfernen, die wasm-bindgen
+# braucht; Namen und Herkunftsangaben entfernt deshalb erst wasm-bindgen.
+[profile.release-web]
+inherits = "release"
+strip = "debuginfo"

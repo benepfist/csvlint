@@ -69,6 +69,11 @@ crates/
     src/job.rs             Prüfläufe in eigenem Thread, Befunde/Ergebnis per poll()
     src/settings.rs        Auswahlen der Oberfläche → Options (testbar ohne gpui)
     src/theme.rs           Farben und Bedienelemente aus gpui-Grundelementen
+  csvlint-web/              Browser (WebAssembly), im Aufbau: docs/plan-webassembly.md
+    src/                   Bindings: Blob lesen/schreiben, Einstellungen, Meldungen
+    www/                   Webseite und Web Worker
+    build.mjs              baut die Webseite nach target/web
+    tests/browser.mjs      vergleicht den Browser mit der Kommandozeile
 ```
 
 ### Schnittstelle für Anwendungen (`csvlint-core`)

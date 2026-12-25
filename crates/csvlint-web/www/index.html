@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+    <title>csvlint</title>
+    <link rel="icon" href="csvlint.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="style.css">
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <h1>csvlint</h1>
+    <p>Die Datei wird im Browser geprüft und verlässt dieses Gerät nicht.</p>
+    <label>CSV-Datei: <input id="file" type="file" accept=".csv,.tsv,.txt,text/csv"></label>
+    <p id="status" role="status"></p>
+    <pre id="report"></pre>
+  </body>
+</html>
