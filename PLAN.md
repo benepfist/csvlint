@@ -69,7 +69,7 @@ crates/
     src/job.rs             Prüfläufe in eigenem Thread, Befunde/Ergebnis per poll()
     src/settings.rs        Auswahlen der Oberfläche → Options (testbar ohne gpui)
     src/theme.rs           Farben und Bedienelemente aus gpui-Grundelementen
-  csvlint-web/              Browser (WebAssembly), im Aufbau: docs/plan-webassembly.md
+  csvlint-web/              Browser (WebAssembly), siehe docs/plan-webassembly.md
     src/                   Bindings: Blob lesen/schreiben, Einstellungen, Meldungen
     www/                   Webseite und Web Worker
     build.mjs              baut die Webseite nach target/web
@@ -325,10 +325,14 @@ der C-Bibliothek ab. Unter Windows hat die Release-GUI kein Konsolenfenster
 
 - `.github/workflows/ci.yml` – bei Push auf `main` und Pull Requests:
   `cargo fmt --check`, `clippy -D warnings`, Tests unter Linux und Windows,
-  statischer Linux-Build (musl) inkl. Probelauf mit `examples/beispiel.csv`.
+  statischer Linux-Build (musl) inkl. Probelauf mit `examples/beispiel.csv`,
+  Webseite mit Browsertests in Chrome und Firefox.
 - `.github/workflows/release.yml` – beim Push eines Tags `v*`: prüft, dass der
   Tag zur Version in `Cargo.toml` passt, testet, baut Linux (musl) und Windows,
-  packt `.tar.gz` / `.zip` mit SHA-256-Prüfsumme und legt ein GitHub-Release an.
+  packt `.tar.gz` / `.zip` mit SHA-256-Prüfsumme und legt ein GitHub-Release an;
+  dazu die Webseite als `csvlint-web-vX.Y.Z.zip`.
+- `.github/actions/build-web` – baut die Webseite für beide Workflows;
+  `wasm-bindgen` kommt als fertiges Binary in der Version aus `Cargo.lock`.
 
 ```
 # neue Version veröffentlichen
@@ -371,6 +375,9 @@ git push origin main v0.2.0
 7c. **Weitere Korrekturen** ✅ – umgebrochene Zeilen (`--fix join`), einzelnes CR
    (`--fix cr`), offene Anführungszeichen (`--fix unclosed`), fehlende Felder
    (`--fix fill`)
+7d. **Browser** ✅ – `csvlint-web` als WebAssembly mit HTML-Oberfläche; offen sind
+   Tabellenansicht, manuelle Korrektur und ein Test in Safari
+   (`docs/plan-webassembly.md`)
 8. **GUI-Ausbau (optional)** – Tastaturkürzel, freie Eingabe von Trennzeichen,
    Einstellungen merken, zuletzt geöffnete Dateien, Vorschau der Datei
 
@@ -391,6 +398,8 @@ git push origin main v0.2.0
 - Keine zeilenweise Kodierungskorrektur: Die Kodierung gilt für die ganze
   Datei. Eine Erkennung nach Mehrheit mit `--fix encoding` war in 0.3.0
   eingebaut und wurde wieder entfernt.
+- Die Weboberfläche ist HTML statt gpui: Das Web-Backend von gpui 0.3 kennt weder
+  Dateidialoge noch das Hineinziehen von Dateien.
 - Zeilenenden und BOM sind nur Hinweise (Exit-Code bleibt 0): Es sind
   Formatfragen, die `--out` ohnehin bereinigt; typische Excel-/Windows-CSVs
   gelten damit nicht als fehlerhaft.

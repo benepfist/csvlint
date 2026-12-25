@@ -66,3 +66,20 @@ jobs:
           code=$?
           set -e
           test "$code" -eq 1
+
+  web:
+    name: Webseite (WebAssembly, ${{ matrix.browser }})
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/build-web
+      - name: Vergleich mit der Kommandozeile
+        run: node crates/csvlint-web/tests/browser.mjs ${{ matrix.browser }}
+      - name: Bedienung der Seite
+        run: node crates/csvlint-web/tests/ui.mjs ${{ matrix.browser }}

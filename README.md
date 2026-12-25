@@ -3,8 +3,8 @@
 <img src="assets/csvlint.png" alt="csvlint-Icon: rostfarbene Krabbe mit Monokel, liest eine Liste" width="96" align="right">
 
 Werkzeug in Rust, das CSV-Dateien prüft, fehlerhafte Zeilen meldet und auf Wunsch
-eine bereinigte Kopie schreibt – als Kommandozeilenprogramm (`csvlint`) und mit
-grafischer Oberfläche (`csvlint-gui`).
+eine bereinigte Kopie schreibt – als Kommandozeilenprogramm (`csvlint`), mit
+grafischer Oberfläche (`csvlint-gui`) und als Webseite im Browser (`csvlint-web`).
 
 - erkennt **Trennzeichen**, **Zeichenkodierung**, **Zeilenenden** und **BOM** automatisch
 - findet falsche Feldanzahl, fehlerhafte Anführungszeichen und ungültige Zeichen
@@ -13,6 +13,7 @@ grafischer Oberfläche (`csvlint-gui`).
 - schreibt gültige Zeilen **byte-genau** in eine neue Datei – mit Linux-Zeilenenden und ohne BOM
 - Kommandozeile als einzelnes Binary ohne Abhängigkeiten für Windows und Linux
 - grafische Oberfläche mit Befundliste, Filter, Fortschritt und Abbrechen
+- im Browser als WebAssembly: Die Datei wird lokal geprüft und nicht hochgeladen
 
 ## Installation
 
@@ -25,6 +26,7 @@ Auf der Release-Seite des Repositorys liegen Archive für
 | Windows x86_64 | `csvlint-vX.Y.Z-x86_64-pc-windows-msvc.zip` | `csvlint.exe`, `csvlint-gui.exe` |
 | Linux x86_64 (statisch, jede Distribution) | `csvlint-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` | `csvlint` |
 | Linux x86_64 (glibc) | `csvlint-gui-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` | `csvlint-gui`, `csvlint.desktop`, Icon |
+| Browser | `csvlint-web-vX.Y.Z.zip` | statische Webseite für einen eigenen Webserver, siehe [Im Browser](#im-browser) |
 
 Zu jedem Archiv gibt es eine `.sha256`-Datei mit der Prüfsumme. Die Programme
 auspacken und in einen Ordner im `PATH` legen. Die GUI braucht unter Linux eine
@@ -55,6 +57,15 @@ cargo build --release -p csvlint-gui   # → target/release/csvlint-gui(.exe)
 ```
 
 Die GUI nutzt [gpui](https://gpui.rs); der erste Build dauert einige Minuten.
+
+Webseite bauen (braucht zusätzlich [Node.js](https://nodejs.org) ab Version 22):
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --locked --version 0.2.130   # Version wie in Cargo.lock
+node crates/csvlint-web/build.mjs                           # → target/web
+npx serve target/web                                        # lokal ausprobieren
+```
 
 Linux-Binary unter Windows bauen (statisch gegen musl, ohne zusätzlichen Linker):
 
@@ -127,6 +138,25 @@ csvlint-gui daten.csv        # Datei direkt öffnen und prüfen
   **Bericht speichern…** denselben Textbericht wie `--report`.
 - Große Dateien: Fortschrittsbalken und **Abbrechen**; eine abgebrochene
   bereinigte Datei wird nicht geschrieben.
+
+## Im Browser
+
+![csvlint im Browser mit der Beispieldatei](docs/web.png)
+
+`csvlint-web` ist eine statische Webseite mit derselben Prüflogik. Die Prüfung
+läuft als WebAssembly im Browser: **Die CSV-Datei verlässt das Gerät nicht.**
+Bericht und bereinigte Datei sind dieselben wie bei der Kommandozeile.
+
+- Bedienung und Einstellungen wie in der Desktop-Oberfläche; noch nicht
+  enthalten sind die Tabellenansicht und die manuelle Korrektur einzelner Zeilen.
+- Browser: aktuelle Versionen von Chrome, Edge und Firefox (ab 123 bzw. 120).
+  Safari (ab 17.5) sollte funktionieren, ist aber noch nicht getestet.
+- Zeichen, die in der Kodierung der bereinigten Datei fehlen, werden erst beim
+  Speichern gemeldet; die Zeilen fehlen dann in der Datei.
+
+**Bereitstellen:** Archiv auspacken und den Ordner über einen beliebigen
+Webserver ausliefern. Dateien vom Typ `.wasm` sollten als `application/wasm`
+ausgeliefert werden. Direkt aus dem Dateisystem (`file://`) läuft die Seite nicht.
 
 ## Beispiel
 
@@ -331,6 +361,10 @@ Leere Werte passen zu jedem Typ.
 cargo test --workspace                  # Unit- und End-to-End-Tests
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+
+# Webseite: nach build.mjs, mit Chrome/Edge oder dem Argument firefox
+node crates/csvlint-web/tests/browser.mjs   # Vergleich mit der Kommandozeile
+node crates/csvlint-web/tests/ui.mjs        # Bedienung der Seite
 ```
 
 Der Code ist ein Cargo-Workspace:
@@ -340,12 +374,14 @@ Der Code ist ein Cargo-Workspace:
 | `crates/csvlint-core` | die gesamte Prüflogik als Bibliothek – ohne Abhängigkeit von CLI oder GUI |
 | `crates/csvlint-cli` | die Kommandozeile (Binary `csvlint`) |
 | `crates/csvlint-gui` | die grafische Oberfläche mit gpui (Binary `csvlint-gui`) |
+| `crates/csvlint-web` | die Webseite: WebAssembly-Bindings und HTML-Oberfläche |
 | `assets` | Programm-Icon: `csvlint.svg` (Quelle), daraus `csvlint.ico` (16–256 px) und `csvlint.png`; `csvlint.desktop` für Linux |
 
-CLI und GUI nutzen nur `csvlint-core`:
+CLI, GUI und Webseite nutzen nur `csvlint-core`:
 `csvlint_core::run(&options, &control, |issue| …)` führt einen kompletten
 Prüflauf aus, meldet Befunde laufend über den Callback und lässt sich über
-`Control` beobachten und abbrechen.
+`Control` beobachten und abbrechen. Ohne Dateipfade geht dasselbe mit
+`csvlint_core::run_source`.
 
 Unter Windows betten die `build.rs` von CLI und GUI `assets/csvlint.ico` als
 Ressource 1 ein (`embed-resource`); gpui verwendet sie auch als Fenster-Icon.
@@ -353,7 +389,7 @@ Nach einer Änderung am SVG müssen `.ico` und `.png` neu erzeugt werden.
 
 GitHub Actions prüft jeden Push auf `main` und jeden Pull Request
 (`.github/workflows/ci.yml`). Ein gepushter Tag `vX.Y.Z` baut die Binaries und
-legt ein GitHub-Release an (`.github/workflows/release.yml`); der Tag muss zur
+das Web-Paket und legt ein GitHub-Release an (`.github/workflows/release.yml`); der Tag muss zur
 Version in `Cargo.toml` passen.
 
 Architektur, Entscheidungen und bekannte Grenzen stehen in [`PLAN.md`](PLAN.md).

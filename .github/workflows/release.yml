@@ -98,9 +98,38 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  web:
+    name: Webseite (WebAssembly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-web
+      - name: Browsertests
+        run: |
+          node crates/csvlint-web/tests/browser.mjs chrome
+          node crates/csvlint-web/tests/ui.mjs chrome
+
+      - name: Paket erstellen
+        run: |
+          name="csvlint-web-${GITHUB_REF_NAME}"
+          mkdir dist
+          cp -r target/web "dist/$name"
+          cd dist
+          zip -qr "$name.zip" "$name"
+          sha256sum "$name.zip" > "$name.zip.sha256"
+          rm -r "$name"
+          ls -l
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: csvlint-web
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: GitHub-Release
-    needs: build
+    needs: [build, web]
     runs-on: ubuntu-latest
     permissions:
       contents: write
